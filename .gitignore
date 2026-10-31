@@ -1,0 +1,41 @@
+# Виртуальное окружение и кэши Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Локальное состояние программы: журналы, индекс, логи, экспорт
+state/
+*.db
+*.db-wal
+*.db-shm
+*.log
+logs/
+exports/
+.pytest_tmp/
+demo-media/
+
+# Настройки редакторов
+.idea/
+.vscode/
+*.swp
+
+# Сборки
+build/
+dist/
+
+# Секреты и локальные конфиги — в публичный репозиторий не попадают
+.env
+.env.*
+*.secret
+secrets.*
+config.local.*
+
+# Windows
+Thumbs.db
+desktop.ini
+$RECYCLE.BIN/
