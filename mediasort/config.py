@@ -18,6 +18,8 @@ UNKNOWN_TREE = "Unsorted/{year}/{year}-{month}"
 #: Шаблон имени файла: дата_время_исходное_имя.jpg
 FILENAME_TEMPLATE = "{date}_{time}_{original}{ext}"
 DEFAULT_SUBDIR = "_Sorted"
+#: Пресет «только сжать»: сюда складывается результат.
+DEFAULT_COMPRESS_SUBDIR = "_Compressed"
 
 
 def state_root() -> Path:
@@ -73,6 +75,8 @@ class Settings:
     source: Path
     dest: Path | None = None
     mode: str = "copy"  # copy | move
+    #: sort — раскладывать по датам, compress — только сжать с сохранением структуры.
+    preset: str = "sort"
 
     photo_tree: str = PHOTO_TREE
     video_tree: str = VIDEO_TREE
@@ -117,6 +121,11 @@ class Settings:
         self.dest = Path(self.dest).expanduser().absolute()
         if self.mode not in ("copy", "move"):
             raise ValueError(f"Неизвестный режим: {self.mode}")
+        if self.preset not in ("sort", "compress"):
+            raise ValueError(f"Неизвестный пресет: {self.preset}")
+        if self.preset == "compress":
+            # Сжатие никогда не переносит: оригиналы должны остаться.
+            self.mode = "copy"
         if self.junk_policy not in ("ignore", "quarantine"):
             raise ValueError(f"Неизвестная политика для мусора: {self.junk_policy}")
         if self.video_codec not in ("hevc", "h264", "av1"):
@@ -152,6 +161,11 @@ class Settings:
             errors.append(
                 "Перенос вместе со сжатием запрещён: перекодированный файл "
                 "не заменит оригинал. Используй копирование — оригиналы останутся."
+            )
+        if self.preset == "compress" and not (self.compress_video or self.photo_convert):
+            errors.append(
+                "Пресет «только сжать»: включи сжатие видео и/или приведение фото "
+                "к формату — иначе сжимать нечего."
             )
         if self.compress_video:
             try:

@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .config import DEFAULT_SUBDIR, Settings, state_root
+from .config import DEFAULT_COMPRESS_SUBDIR, DEFAULT_SUBDIR, Settings, state_root
 from .db import Cache
 from .executor import Executor
 from .journal import Journal, list_runs
@@ -28,16 +28,24 @@ COMMANDS = {"tui", "scan", "apply", "undo", "devices", "doctor", "get-ffmpeg"}
 # ----------------------------------------------------------------------
 def _settings(args: argparse.Namespace) -> Settings:
     source = Path(args.path).expanduser().absolute()
-    dest = Path(args.dest).expanduser().absolute() if args.dest else source / DEFAULT_SUBDIR
+    preset = "compress" if getattr(args, "compress", False) else getattr(args, "preset", "sort")
+    if args.dest:
+        dest = Path(args.dest).expanduser().absolute()
+    elif preset == "compress":
+        dest = source / DEFAULT_COMPRESS_SUBDIR
+    else:
+        dest = source / DEFAULT_SUBDIR
     settings = Settings(
         source=source,
         dest=dest,
         mode=args.mode,
-        compress_video=getattr(args, "compress_video", False),
+        preset=preset,
+        compress_video=getattr(args, "compress_video", False)
+        or (preset == "compress" and not getattr(args, "no_video", False)),
         video_codec=getattr(args, "codec", "hevc"),
         photo_convert=bool(getattr(args, "photo_format", None)),
-        photo_format=getattr(args, "photo_format", None) or "heic",
-        photo_quality=getattr(args, "photo_quality", 90),
+        photo_format=getattr(args, "photo_format", None) or "avif",
+        photo_quality=getattr(args, "photo_quality", 80),
     )
     crf = getattr(args, "crf", 0)
     if crf:
@@ -248,6 +256,12 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--dest", help="куда складывать (по умолчанию <path>\\_Sorted)")
         p.add_argument("--mode", choices=["copy", "move"], default="copy",
                        help="копировать (по умолчанию) или переносить")
+        p.add_argument("--preset", choices=["sort", "compress"], default="sort",
+                       help="sort — раскладывать по датам, compress — только сжать")
+        p.add_argument("--compress", action="store_true",
+                       help="пресет «только сжать» в <path>\\_Compressed")
+        p.add_argument("--no-video", action="store_true",
+                       help="в пресете сжатия не трогать видео")
         p.add_argument("--limit", type=int, default=25, help="сколько строк показать")
         p.add_argument("--workers", type=int, default=8, help="потоков")
         p.add_argument("--compress-video", action="store_true",
@@ -258,8 +272,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="качество видео: меньше — лучше и больше")
         p.add_argument("--photo-format", choices=["heic", "avif", "webp", "jpeg"],
                        help="приводить фото к одному формату")
-        p.add_argument("--photo-quality", type=int, default=90,
-                       help="качество фото 1-100 (по умолчанию 90)")
+        p.add_argument("--photo-quality", type=int, default=80,
+                       help="качество фото 1-100 (по умолчанию 80)")
         p.set_defaults(func=func)
         if name == "scan":
             p.add_argument("--csv", help="сохранить план в CSV")

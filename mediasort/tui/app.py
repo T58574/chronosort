@@ -21,6 +21,7 @@ class MediaSorterApp(App):
     #title { padding: 1 2 0 2; text-style: bold; color: $accent; }
     #setup, #devices, #scan, #review, #apply, #history { padding: 0 1; }
     Input { margin: 0 0 1 0; }
+    #setup Select { margin: 0 0 1 0; }
     #buttons { height: auto; padding: 1 0; }
     #buttons Button { margin-right: 1; }
     #mode-row, #compress-row, #photo-row { height: auto; }

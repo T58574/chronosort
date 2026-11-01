@@ -19,7 +19,7 @@ from typing import Any, Callable
 
 from . import naming
 from .classify import is_screenshot
-from .config import Settings
+from .config import DEFAULT_COMPRESS_SUBDIR, Settings
 from .db import Cache
 from .hashing import full_hash, partial_hash
 from .meta import MediaMeta, read_meta
@@ -356,6 +356,15 @@ def build_plan(
             meta.date = datetime.fromtimestamp(entry.mtime)
             meta.date_source = "файл:mtime"
 
+    if settings.preset == "compress":
+        if progress is not None:
+            progress("plan", 0, max(1, len(media)), "считаем пути…")
+        compress_dest = settings.dest or (settings.source / DEFAULT_COMPRESS_SUBDIR)
+        return _build_compress_plan(
+            media, metas, settings, compress_dest,
+            other=len(other), junk=len(junk),
+        )
+
     duplicates: dict[Path, Path] = {}
     if settings.dedupe:
         if progress is not None:
@@ -527,6 +536,105 @@ def build_plan(
         "workers": workers,
     }
     return Plan(run_id=uuid.uuid4().hex[:12], settings=settings, items=items, stats=stats)
+
+
+def _relative_to_source(path: Path, source: Path) -> Path:
+    """Путь относительно источника: структура папок сохраняется."""
+    try:
+        return path.relative_to(source)
+    except ValueError:
+        return Path(path.name)
+
+
+def _build_compress_plan(
+    media: list[FileEntry],
+    metas: dict[Path, MediaMeta],
+    settings: Settings,
+    dest: Path,
+    *,
+    other: int = 0,
+    junk: int = 0,
+) -> Plan:
+    """Пресет «только сжать»: без дат, переименований и карантина.
+
+    Структура папок источника повторяется один в один, меняется только
+    расширение у тех файлов, которые действительно перекодируются.
+    """
+    items: list[PlanItem] = []
+    used: set[str] = set()
+
+    for seq, entry in enumerate(sorted(media, key=lambda e: str(e.path).casefold()), start=1):
+        meta = metas[entry.path]
+        warnings: list[str] = []
+        transform, label = _decide_transform(entry, meta, settings)
+        relative = _relative_to_source(entry.path, settings.source)
+
+        if not transform:
+            reason = "уже в нужном формате"
+            if entry.kind == "video" and settings.compress_video:
+                if meta.duration <= 0:
+                    reason = "видео не читается"
+                    warnings.append("сжатие пропущено")
+                elif "HEVC" in str(meta.extra.get("video_codec", "")).upper():
+                    reason = "уже HEVC"
+            items.append(
+                PlanItem(
+                    seq=seq, src=entry.path, dst=None, action="skip",
+                    reason=reason, kind=entry.kind, size=entry.size,
+                    date=meta.date, date_source=meta.date_source, meta=meta,
+                    warnings=warnings,
+                )
+            )
+            continue
+
+        if transform == "video":
+            suffix = ".mp4"
+        else:
+            from . import imageconvert
+
+            suffix = imageconvert.target_suffix(settings.photo_format)
+
+        try:
+            raw_target = (dest / relative).with_suffix(suffix)
+        except ValueError:
+            raw_target = dest / relative.parent / (relative.name + suffix)
+
+        if raw_target.exists():
+            items.append(
+                PlanItem(
+                    seq=seq, src=entry.path, dst=raw_target, action="skip",
+                    reason="уже сжато ранее", kind=entry.kind, size=entry.size,
+                    date=meta.date, date_source=meta.date_source, meta=meta,
+                )
+            )
+            continue
+
+        target = _claim(raw_target, used)
+        items.append(
+            PlanItem(
+                seq=seq, src=entry.path, dst=target, action="copy",
+                reason=label, kind=entry.kind, size=entry.size,
+                date=meta.date, date_source=meta.date_source, meta=meta,
+                warnings=warnings, transform=transform, transform_label=label,
+            )
+        )
+
+    stats = {
+        "media": len(media),
+        "photos": sum(1 for e in media if e.kind == "photo"),
+        "videos": sum(1 for e in media if e.kind == "video"),
+        "duplicates": 0,
+        "no_date": sum(1 for item in items if item.date is None),
+        "junk": junk,
+        "other": other,
+        "sidecars": 0,
+        "transcode": sum(1 for item in items if item.transform),
+        "workers": 0,
+        "preset": "compress",
+    }
+    return Plan(
+        run_id=uuid.uuid4().hex[:12], settings=settings, items=items, stats=stats
+    )
 
 
 def _reason_text(meta: MediaMeta, screenshot: bool) -> str:

@@ -173,6 +173,61 @@ def test_photo_already_in_target_format_is_not_converted(tmp_path):
     assert plan.items[0].transform == ""
 
 
+def test_compress_preset_keeps_structure_and_names(tmp_path):
+    nested = tmp_path / "DCIM" / "100APPLE"
+    nested.mkdir(parents=True)
+    photo = make_photo(nested / "IMG_1.jpg")
+
+    settings = Settings(
+        source=tmp_path,
+        dest=tmp_path / "_Compressed",
+        preset="compress",
+        photo_convert=True,
+        photo_format="avif",
+    )
+    plan = build_plan([entry_for(photo)], settings)
+    item = plan.items[0]
+
+    assert item.action == "copy"
+    assert item.transform == "photo"
+    assert item.dst == tmp_path / "_Compressed" / "DCIM" / "100APPLE" / "IMG_1.avif"
+
+
+def test_compress_preset_skips_without_actions(tmp_path):
+    photo = make_photo(tmp_path / "IMG_2.jpg")
+    settings = Settings(
+        source=tmp_path, dest=tmp_path / "_Compressed", preset="compress"
+    )
+    errors = settings.validate()
+    assert any("сжать" in error for error in errors)
+
+
+def test_compress_preset_forces_copy(tmp_path):
+    settings = Settings(
+        source=tmp_path,
+        dest=tmp_path / "_Compressed",
+        preset="compress",
+        mode="move",
+        compress_video=True,
+    )
+    assert settings.mode == "copy"
+
+
+def test_compress_preset_skips_existing_result(tmp_path):
+    photo = make_photo(tmp_path / "IMG_3.jpg")
+    dest = tmp_path / "_Compressed"
+    dest.mkdir()
+    (dest / "IMG_3.avif").write_bytes(b"already")
+
+    settings = Settings(
+        source=tmp_path, dest=dest, preset="compress",
+        photo_convert=True, photo_format="avif",
+    )
+    plan = build_plan([entry_for(photo)], settings)
+    assert plan.items[0].action == "skip"
+    assert "уже сжато" in plan.items[0].reason
+
+
 def test_sidecar_moves_with_media(tmp_path):
     photo = make_photo(tmp_path / "IMG_9.jpg")
     sidecar = tmp_path / "IMG_9.jpg.json"

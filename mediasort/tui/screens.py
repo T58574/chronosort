@@ -28,7 +28,7 @@ from textual.widgets import (
 )
 
 from ..classify import is_screenshot
-from ..config import DEFAULT_SUBDIR, Settings, state_root
+from ..config import DEFAULT_COMPRESS_SUBDIR, DEFAULT_SUBDIR, Settings, state_root
 from ..devices import dcim_folders, import_device, list_portable_devices, list_volumes
 from ..executor import Executor
 from ..journal import Journal, list_runs
@@ -76,6 +76,16 @@ class SetupScreen(Screen):
         yield Header(show_clock=True)
         with Vertical(id="setup"):
             yield Static("MediaSorter — безопасная сортировка фото и видео", id="title")
+            yield Label("Что делать:")
+            yield Select(
+                [
+                    ("Разложить по датам и типам", "sort"),
+                    ("Только сжать в отдельную папку", "compress"),
+                ],
+                value=app.settings.preset,
+                allow_blank=False,
+                id="preset",
+            )
             yield Label("1. Папка, которую нужно разобрать:")
             yield Input(value=str(app.settings.source), id="source",
                         placeholder=r"например D:\Фото и видео")
@@ -114,19 +124,55 @@ class SetupScreen(Screen):
 
     # ------------------------------------------------------------------
     def _settings(self) -> Settings:
+        preset = str(self.query_one("#preset", Select).value)
         source = Path(self.query_one("#source", Input).value.strip().strip('"'))
         dest_text = self.query_one("#dest", Input).value.strip().strip('"')
-        dest = Path(dest_text) if dest_text else source / DEFAULT_SUBDIR
-        mode = "move" if self.query_one("#mode", Switch).value else "copy"
+        if dest_text:
+            dest = Path(dest_text)
+        elif preset == "compress":
+            dest = source / DEFAULT_COMPRESS_SUBDIR
+        else:
+            dest = source / DEFAULT_SUBDIR
+        move_allowed = preset == "sort" and self.query_one("#mode", Switch).value
         settings = replace(
             _app(self).settings,
             source=source,
             dest=dest,
-            mode=mode,
+            mode="move" if move_allowed else "copy",
+            preset=preset,
             compress_video=self.query_one("#compress-video", Switch).value,
             photo_convert=self.query_one("#convert-photo", Switch).value,
         )
         return settings
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id != "preset":
+            return
+        preset = str(event.value)
+        mode_switch = self.query_one("#mode", Switch)
+        video_switch = self.query_one("#compress-video", Switch)
+        photo_switch = self.query_one("#convert-photo", Switch)
+
+        if preset == "compress":
+            mode_switch.value = False
+            mode_switch.disabled = True
+            if not video_switch.value and not photo_switch.value:
+                video_switch.value = True
+        else:
+            mode_switch.disabled = False
+
+        self._sync_dest(preset)
+
+    def _sync_dest(self, preset: str) -> None:
+        """Подставить _Sorted/_Compressed, если пользователь не менял путь."""
+        source_text = self.query_one("#source", Input).value.strip().strip('"')
+        if not source_text:
+            return
+        dest_input = self.query_one("#dest", Input)
+        current = dest_input.value.strip().strip('"')
+        if not current or Path(current).name in (DEFAULT_SUBDIR, DEFAULT_COMPRESS_SUBDIR):
+            target = DEFAULT_COMPRESS_SUBDIR if preset == "compress" else DEFAULT_SUBDIR
+            dest_input.value = str(Path(source_text) / target)
 
     def _compression_summary(self) -> str:
         settings = _app(self).settings
