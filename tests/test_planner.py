@@ -151,6 +151,28 @@ def test_unknown_date_goes_to_unsorted(tmp_path):
     assert "дата неизвестна" in item.warnings
 
 
+def test_photo_conversion_is_marked(tmp_path):
+    photo = make_photo(tmp_path / "IMG_7.jpg")
+    plan = build_plan(
+        [entry_for(photo)],
+        settings_for(tmp_path, photo_convert=True, photo_format="heic"),
+    )
+    item = plan.items[0]
+
+    assert item.transform == "photo"
+    assert item.dst is not None and item.dst.suffix == ".heic"
+    assert "HEIC" in item.action_text
+
+
+def test_photo_already_in_target_format_is_not_converted(tmp_path):
+    photo = make_photo(tmp_path / "IMG_8.jpg")
+    plan = build_plan(
+        [entry_for(photo)],
+        settings_for(tmp_path, photo_convert=True, photo_format="jpeg"),
+    )
+    assert plan.items[0].transform == ""
+
+
 def test_sidecar_moves_with_media(tmp_path):
     photo = make_photo(tmp_path / "IMG_9.jpg")
     sidecar = tmp_path / "IMG_9.jpg.json"

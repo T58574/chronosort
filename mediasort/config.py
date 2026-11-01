@@ -92,6 +92,22 @@ class Settings:
     include_hidden: bool = False
     follow_links: bool = False
 
+    # --- сжатие ------------------------------------------------------
+    #: Перекодировать видео (по умолчанию выключено).
+    compress_video: bool = False
+    video_codec: str = "hevc"  # hevc | h264 | av1
+    video_crf: int = 26
+    video_preset: str = "medium"
+    video_max_height: int = 0
+    video_min_size_mb: int = 0
+    #: Приводить фото к одному формату.
+    photo_convert: bool = False
+    photo_format: str = "avif"  # avif | heic | webp | jpeg
+    photo_quality: int = 80
+    photo_max_dimension: int = 0
+    #: Не сохранять результат, если он оказался больше исходника.
+    keep_if_bigger: bool = True
+
     exclude: tuple[str, ...] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
@@ -103,6 +119,10 @@ class Settings:
             raise ValueError(f"Неизвестный режим: {self.mode}")
         if self.junk_policy not in ("ignore", "quarantine"):
             raise ValueError(f"Неизвестная политика для мусора: {self.junk_policy}")
+        if self.video_codec not in ("hevc", "h264", "av1"):
+            raise ValueError(f"Неизвестный видеокодек: {self.video_codec}")
+        if self.photo_format not in ("heic", "avif", "webp", "jpeg"):
+            raise ValueError(f"Неизвестный формат фото: {self.photo_format}")
         self.exclude = tuple(self.exclude)
 
     # ------------------------------------------------------------------
@@ -128,6 +148,26 @@ class Settings:
                     f"Источник на {kind} носителе — перенос запрещён, "
                     "используй копирование."
                 )
+        if self.mode == "move" and (self.compress_video or self.photo_convert):
+            errors.append(
+                "Перенос вместе со сжатием запрещён: перекодированный файл "
+                "не заменит оригинал. Используй копирование — оригиналы останутся."
+            )
+        if self.compress_video:
+            try:
+                from . import ffmpeg as ffmpeg_tools
+
+                if ffmpeg_tools.find_ffmpeg() is None:
+                    errors.append(
+                        "Для сжатия видео нужен ffmpeg: python -m mediasort get-ffmpeg"
+                    )
+                elif not ffmpeg_tools.available_encoders().get(self.video_codec, False):
+                    errors.append(
+                        f"В этой сборке ffmpeg нет энкодера для «{self.video_codec}». "
+                        "Выбери hevc или h264."
+                    )
+            except Exception:
+                pass
         return errors
 
     def tree_for(self, group: str, screenshot: bool = False) -> str:

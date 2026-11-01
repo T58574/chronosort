@@ -3,7 +3,7 @@
 import asyncio
 
 from PIL import Image
-from textual.widgets import Button, DataTable, Input
+from textual.widgets import Button, DataTable, Input, Switch
 
 from mediasort.tui.app import MediaSorterApp
 
@@ -24,6 +24,16 @@ def test_tui_boots_and_builds_plan(tmp_path):
             await pilot.pause()
 
             screen = app.screen
+            assert screen.query_one("#compress-video", Switch) is not None
+            assert screen.query_one("#convert-photo", Switch) is not None
+
+            screen.query_one("#codec", Button).press()
+            await pilot.pause()
+            assert type(app.screen).__name__ == "CompressionScreen"
+            await pilot.press("escape")
+            await pilot.pause()
+            assert type(app.screen).__name__ == "SetupScreen"
+
             screen.query_one("#source", Input).value = str(tmp_path)
             screen.query_one("#dest", Input).value = str(tmp_path / "_Sorted")
             screen.query_one("#scan", Button).press()

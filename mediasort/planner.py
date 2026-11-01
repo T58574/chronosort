@@ -51,6 +51,9 @@ class PlanItem:
     meta: MediaMeta | None = None
     sidecars: list[tuple[Path, Path]] = field(default_factory=list)
     error: str = ""
+    #: "" | "video" | "photo" — файл нужно перекодировать при сохранении.
+    transform: str = ""
+    transform_label: str = ""
 
     @property
     def name(self) -> str:
@@ -70,12 +73,15 @@ class PlanItem:
 
     @property
     def action_text(self) -> str:
-        return {
+        base = {
             "copy": "копировать",
             "move": "перенести",
             "quarantine": "в карантин",
             "skip": "пропуск",
         }.get(self.action, self.action)
+        if self.transform and self.action in ("copy", "move"):
+            return f"{base} + {self.transform_label}"
+        return base
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -92,6 +98,8 @@ class PlanItem:
             "warnings": list(self.warnings),
             "sidecars": [{"src": str(s), "dst": str(d)} for s, d in self.sidecars],
             "error": self.error,
+            "transform": self.transform,
+            "transform_label": self.transform_label,
         }
 
 
@@ -126,8 +134,11 @@ class Plan:
             f"переносов {totals['move']}",
             f"дублей {totals['quarantine']}",
             f"пропусков {totals['skip']}",
-            human_size(totals["bytes"]),
         ]
+        transcodes = sum(1 for item in self.items if item.transform and item.included)
+        if transcodes:
+            parts.append(f"сжатие {transcodes}")
+        parts.append(human_size(totals["bytes"]))
         return " · ".join(parts)
 
 
@@ -375,6 +386,14 @@ def build_plan(
         warnings: list[str] = []
         if meta.date is None:
             warnings.append("дата неизвестна")
+        transform, transform_label = _decide_transform(entry, meta, settings)
+        if (
+            group == "video"
+            and settings.compress_video
+            and not transform
+            and meta.duration <= 0
+        ):
+            warnings.append("видео не читается — сжатие пропущено")
 
         if entry.path in duplicates:
             keeper = duplicates[entry.path]
@@ -405,9 +424,16 @@ def build_plan(
         if meta.date is None:
             relative = Path("Unsorted") / naming.sanitize_component(entry.path.name)
         else:
+            ext = entry.path.suffix
+            if transform == "video":
+                ext = ".mp4"
+            elif transform == "photo":
+                from . import imageconvert
+
+                ext = imageconvert.target_suffix(settings.photo_format)
             ctx = naming.context_for(
                 dt=meta.date, meta=meta, stem=entry.path.stem,
-                ext=entry.path.suffix, kind=group,
+                ext=ext, kind=group,
                 group="Videos" if group == "video" else "Photos",
                 index=seq,
             )
@@ -458,6 +484,7 @@ def build_plan(
                 seq=seq, src=entry.path, dst=target, action=action, reason=reason,
                 kind=group, size=entry.size, date=meta.date,
                 date_source=meta.date_source, meta=meta, warnings=warnings,
+                transform=transform, transform_label=transform_label,
             )
         )
 
@@ -496,6 +523,7 @@ def build_plan(
         "junk": len(junk),
         "other": len(other),
         "sidecars": sum(len(v) for v in sidecar_map.values()),
+        "transcode": sum(1 for item in items if item.transform),
         "workers": workers,
     }
     return Plan(run_id=uuid.uuid4().hex[:12], settings=settings, items=items, stats=stats)
@@ -505,6 +533,34 @@ def _reason_text(meta: MediaMeta, screenshot: bool) -> str:
     if screenshot:
         return f"скриншот · {meta.date_source or 'без метаданных'}"
     return meta.date_source or "без метаданных"
+
+
+def _decide_transform(
+    entry: FileEntry, meta: MediaMeta, settings: Settings
+) -> tuple[str, str]:
+    """Нужно ли перекодировать файл и как подписать это в плане."""
+    if entry.kind == "video" and settings.compress_video:
+        if entry.size < settings.video_min_size_mb * 1024 * 1024:
+            return "", ""
+        if meta.duration <= 0:
+            return "", ""  # файл не читается — кодировать нечего
+        codec = str(meta.extra.get("video_codec", "")).upper()
+        if "HEVC" in codec or "H.265" in codec or "H265" in codec:
+            return "", ""  # уже сжато этим кодеком
+        from .ffmpeg import CODECS
+
+        params = CODECS.get(settings.video_codec, CODECS["hevc"])
+        return "video", f"{params['label']} CRF {settings.video_crf}"
+
+    if entry.kind == "photo" and settings.photo_convert:
+        from . import imageconvert
+
+        suffix = imageconvert.target_suffix(settings.photo_format)
+        if entry.path.suffix.lower() == suffix:
+            return "", ""
+        return "photo", f"{imageconvert.label(settings.photo_format)} q{settings.photo_quality}"
+
+    return "", ""
 
 
 def _name_has_date(stem: str, date: datetime | None) -> bool:

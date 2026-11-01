@@ -57,9 +57,17 @@ def _from_mediainfo(path: Path) -> MediaMeta:
             meta.duration = float(duration) / 1000.0 if duration else 0.0
         except (TypeError, ValueError):
             meta.duration = 0.0
+        # Контейнер и кодек нужны, чтобы не перекодировать уже сжатое видео.
+        meta.extra["container"] = str(getattr(general, "format", "") or "").upper()
+        bitrate = getattr(general, "overall_bit_rate", None)
+        try:
+            meta.extra["bitrate"] = int(bitrate) if bitrate else 0
+        except (TypeError, ValueError):
+            meta.extra["bitrate"] = 0
 
     if videos:
         track = videos[0]
+        meta.extra["video_codec"] = str(getattr(track, "format", "") or "").upper()
         try:
             meta.width = int(track.width or 0)
             meta.height = int(track.height or 0)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import time
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
@@ -21,6 +22,7 @@ from textual.widgets import (
     Label,
     ProgressBar,
     RichLog,
+    Select,
     Static,
     Switch,
 )
@@ -83,6 +85,16 @@ class SetupScreen(Screen):
             with Horizontal(id="mode-row"):
                 yield Switch(value=app.settings.mode == "move", id="mode")
                 yield Label("Переносить файлы (выключено = копировать, оригиналы остаются)")
+            with Horizontal(id="compress-row"):
+                yield Switch(value=app.settings.compress_video, id="compress-video")
+                yield Label("Сжимать видео (перекодировать в компактный кодек)")
+            with Horizontal(id="photo-row"):
+                yield Switch(value=app.settings.photo_convert, id="convert-photo")
+                yield Label("Приводить фото к одному формату")
+            with Horizontal(id="compress-info"):
+                yield Static(self._compression_summary(), id="compress-summary")
+                yield Button("Кодек и качество", id="codec")
+                yield Button("Скачать ffmpeg", id="ffmpeg")
             with Horizontal(id="buttons"):
                 yield Button("Сканировать", variant="primary", id="scan")
                 yield Button("Устройства", id="devices")
@@ -106,10 +118,76 @@ class SetupScreen(Screen):
         dest_text = self.query_one("#dest", Input).value.strip().strip('"')
         dest = Path(dest_text) if dest_text else source / DEFAULT_SUBDIR
         mode = "move" if self.query_one("#mode", Switch).value else "copy"
-        return Settings(source=source, dest=dest, mode=mode)
+        settings = replace(
+            _app(self).settings,
+            source=source,
+            dest=dest,
+            mode=mode,
+            compress_video=self.query_one("#compress-video", Switch).value,
+            photo_convert=self.query_one("#convert-photo", Switch).value,
+        )
+        return settings
+
+    def _compression_summary(self) -> str:
+        settings = _app(self).settings
+        from ..ffmpeg import CODECS
+        from ..imageconvert import FORMATS
+
+        codec = CODECS.get(settings.video_codec, {}).get("label", settings.video_codec)
+        fmt = FORMATS.get(settings.photo_format, {}).get("label", settings.photo_format)
+        return (
+            f"видео: {codec} · CRF {settings.video_crf} · "
+            f"фото: {fmt} · q{settings.photo_quality}"
+        )
+
+    def _set_hint(self, text: str) -> None:
+        self.query_one("#hint", Static).update(text)
 
     def _show_error(self, text: str) -> None:
         self.query_one("#hint", Static).update(f"[red]{text}[/red]")
+
+    def _on_compression(self, values: dict | None) -> None:
+        if not values:
+            return
+        app = _app(self)
+        for key, value in values.items():
+            setattr(app.settings, key, value)
+        self.query_one("#compress-summary", Static).update(self._compression_summary())
+
+    def action_codec(self) -> None:
+        self.app.push_screen(CompressionScreen(_app(self).settings), self._on_compression)
+
+    def action_get_ffmpeg(self) -> None:
+        from .. import ffmpeg as ffmpeg_tools
+
+        if ffmpeg_tools.is_ready():
+            self._set_hint("[green]ffmpeg уже установлен[/green]")
+            return
+        self._set_hint("скачиваю ffmpeg, это ~115 МБ…")
+        self.run_worker(self._download_ffmpeg, thread=True, exclusive=True)
+
+    def _download_ffmpeg(self) -> None:
+        from .. import ffmpeg as ffmpeg_tools
+
+        try:
+            def progress(done: int, total: int, message: str) -> None:
+                if total and done % (4 * 1024 * 1024) < (1 << 20):
+                    self.app.call_from_thread(
+                        self._set_hint, f"скачиваю ffmpeg: {done * 100 // total}%"
+                    )
+
+            path = ffmpeg_tools.ensure_ffmpeg(progress)
+            missing = [
+                name for name, ok in ffmpeg_tools.available_encoders().items() if not ok
+            ]
+            text = f"[green]ffmpeg готов: {path}[/green]"
+            if missing:
+                text += f" · нет энкодеров: {', '.join(missing)}"
+            self.app.call_from_thread(self._set_hint, text)
+        except Exception as exc:
+            self.app.call_from_thread(
+                self._set_hint, f"[red]не удалось скачать ffmpeg: {exc}[/red]"
+            )
 
     # ------------------------------------------------------------------
     def action_scan(self) -> None:
@@ -122,6 +200,14 @@ class SetupScreen(Screen):
         if errors:
             self._show_error(" • ".join(errors))
             return
+        if settings.compress_video:
+            from .. import ffmpeg as ffmpeg_tools
+
+            if not ffmpeg_tools.is_ready():
+                self._show_error(
+                    "Для сжатия нужен ffmpeg — нажми «Скачать ffmpeg»."
+                )
+                return
         _app(self).begin_scan(settings)
 
     def action_devices(self) -> None:
@@ -146,8 +232,73 @@ class SetupScreen(Screen):
             self.action_devices()
         elif button_id == "history":
             self.app.push_screen(HistoryScreen())
+        elif button_id == "codec":
+            self.action_codec()
+        elif button_id == "ffmpeg":
+            self.action_get_ffmpeg()
         elif button_id == "quit":
             self.app.exit()
+
+
+# ======================================================================
+class CompressionScreen(ModalScreen[dict]):
+    """Кодек и качество: параметры сжатия."""
+
+    BINDINGS = [Binding("escape", "cancel", "Отмена")]
+
+    def __init__(self, settings: Settings) -> None:
+        super().__init__()
+        self.current = settings
+
+    def compose(self) -> ComposeResult:
+        from ..ffmpeg import CODECS, available_encoders
+        from ..imageconvert import FORMATS
+
+        encoders = available_encoders()
+        codec_names = [name for name in CODECS if encoders.get(name, False)] or ["hevc"]
+        with Vertical(id="dialog"):
+            yield Static("Сжатие: кодек и качество", id="dialog-title")
+            yield Label("Видеокодек")
+            yield Select(
+                [(CODECS[name]["label"], name) for name in codec_names],
+                value=self.current.video_codec if self.current.video_codec in codec_names
+                else codec_names[0],
+                allow_blank=False,
+                id="codec",
+            )
+            yield Label("CRF видео: меньше — лучше качество и больше файл")
+            yield Input(value=str(self.current.video_crf), id="crf", type="integer")
+            yield Label("Формат фотографий")
+            yield Select(
+                [(params["label"], name) for name, params in FORMATS.items()],
+                value=self.current.photo_format,
+                allow_blank=False,
+                id="format",
+            )
+            yield Label("Качество фото (1–100)")
+            yield Input(value=str(self.current.photo_quality), id="quality", type="integer")
+            with Horizontal(id="dialog-buttons"):
+                yield Button("Отмена", id="cancel", variant="error")
+                yield Button("Сохранить", id="ok", variant="success")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id != "ok":
+            self.dismiss(None)
+            return
+        try:
+            crf = int(self.query_one("#crf", Input).value)
+            quality = int(self.query_one("#quality", Input).value)
+        except (TypeError, ValueError):
+            return
+        self.dismiss({
+            "video_codec": self.query_one("#codec", Select).value,
+            "video_crf": crf,
+            "photo_format": self.query_one("#format", Select).value,
+            "photo_quality": quality,
+        })
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
 
 
 # ======================================================================
@@ -456,14 +607,12 @@ class ReviewScreen(Screen):
     def on_mount(self) -> None:
         table = self.query_one("#table", DataTable)
         table.add_column("✓", key="inc", width=3)
-        table.add_column("#", key="seq", width=6)
-        table.add_column("Тип", key="kind", width=9)
-        table.add_column("Файл", key="name", width=38)
-        table.add_column("Размер", key="size", width=10)
-        table.add_column("Дата", key="date", width=19)
-        table.add_column("Источник даты", key="src", width=18)
-        table.add_column("Куда", key="dst", width=55)
-        table.add_column("Действие", key="action", width=12)
+        table.add_column("Тип", key="kind", width=8)
+        table.add_column("Файл", key="name", width=30)
+        table.add_column("Размер", key="size", width=9)
+        table.add_column("Дата", key="date", width=17)
+        table.add_column("Действие", key="action", width=26)
+        table.add_column("Куда", key="dst", width=42)
         self._rebuild()
         table.focus()
 
@@ -496,16 +645,15 @@ class ReviewScreen(Screen):
         self._visible = rows[:MAX_ROWS]
         for item in self._visible:
             marker = "✓" if item.included else "·"
+            kind_label = {"video": "видео", "photo": "фото"}.get(item.kind, item.kind)
             table.add_row(
                 marker,
-                str(item.seq),
-                "видео" if item.kind == "video" else ("фото" if item.kind == "photo" else item.kind),
-                item.name,
+                kind_label,
+                _short(item.name, 38),
                 human_size(item.size),
                 item.date_text,
-                item.date_source or "—",
-                _short(item.target_text, 90),
                 item.action_text,
+                _short(item.target_text, 60),
                 key=str(item.seq),
             )
         shown = len(self._visible)
@@ -549,6 +697,8 @@ class ReviewScreen(Screen):
                 details.append(f"GPS: {meta.gps[0]:.4f}, {meta.gps[1]:.4f}")
             if details:
                 lines.append("  ".join(details))
+        if item.transform:
+            lines.append(f"[cyan]обработка: {item.transform_label}[/cyan]")
         if item.sidecars:
             lines.append(f"сайдкары: {len(item.sidecars)}")
         if item.warnings:
@@ -715,11 +865,11 @@ class ApplyScreen(Screen):
         except OSError:
             pass
 
-    def _progress(self, index: int, total: int, item: PlanItem) -> None:
+    def _progress(self, index: int, total: int, item: PlanItem, text: str = "") -> None:
         percent = 0 if not total else int(index * 100 / total)
         self.query_one("#bar", ProgressBar).update(total=100, progress=percent)
         self.query_one("#status", Static).update(
-            f"{index}/{total} — {item.action_text}: {_short(item.name, 40)}"
+            f"{index}/{total} — {text or item.action_text}: {_short(item.name, 40)}"
         )
         if index % 10 == 0 or index == total:
             self.query_one("#apply-log", RichLog).write(
@@ -735,7 +885,7 @@ class ApplyScreen(Screen):
                         self.plan,
                         journal,
                         progress=lambda index, total, item, text: self.app.call_from_thread(
-                            self._progress, index, total, item
+                            self._progress, index, total, item, text
                         ),
                     )
                     report = executor.run()

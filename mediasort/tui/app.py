@@ -23,6 +23,10 @@ class MediaSorterApp(App):
     Input { margin: 0 0 1 0; }
     #buttons { height: auto; padding: 1 0; }
     #buttons Button { margin-right: 1; }
+    #mode-row, #compress-row, #photo-row { height: auto; }
+    #compress-info { height: auto; }
+    #compress-info Static { width: 1fr; content-align: left middle; }
+    #compress-info Button { margin-left: 1; }
     #tools Input { width: 1fr; }
     #summary { padding: 0 1; background: $boost; }
     #table, #dev-table, #runs { height: 1fr; }

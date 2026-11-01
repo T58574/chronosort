@@ -22,32 +22,45 @@ from .scan import walk
 from .undo import can_undo, undo_run
 from .util import human_size
 
-COMMANDS = {"tui", "scan", "apply", "undo", "devices", "doctor"}
+COMMANDS = {"tui", "scan", "apply", "undo", "devices", "doctor", "get-ffmpeg"}
 
 
 # ----------------------------------------------------------------------
 def _settings(args: argparse.Namespace) -> Settings:
     source = Path(args.path).expanduser().absolute()
     dest = Path(args.dest).expanduser().absolute() if args.dest else source / DEFAULT_SUBDIR
-    return Settings(source=source, dest=dest, mode=args.mode)
+    settings = Settings(
+        source=source,
+        dest=dest,
+        mode=args.mode,
+        compress_video=getattr(args, "compress_video", False),
+        video_codec=getattr(args, "codec", "hevc"),
+        photo_convert=bool(getattr(args, "photo_format", None)),
+        photo_format=getattr(args, "photo_format", None) or "heic",
+        photo_quality=getattr(args, "photo_quality", 90),
+    )
+    crf = getattr(args, "crf", 0)
+    if crf:
+        settings.video_crf = crf
+    return settings
 
 
 def _print_plan(plan, limit: int) -> None:
     print()
-    print("  #  действие     размер      дата                источник        файл → куда")
-    print("-" * 110)
+    print("  #  действие                     размер      дата                источник        файл → куда")
+    print("-" * 130)
     for item in plan.items[:limit]:
         name = item.name if len(item.name) <= 34 else item.name[:31] + "…"
         target = str(item.dst or "")
         if len(target) > 42:
             target = "…" + target[-41:]
         print(
-            f"{item.seq:>3}  {item.action_text:<11} {human_size(item.size):>9}  "
+            f"{item.seq:>3}  {item.action_text:<26} {human_size(item.size):>9}  "
             f"{item.date_text:<19} {item.date_source[:15]:<15} {name} → {target}"
         )
     if len(plan.items) > limit:
         print(f"… ещё {len(plan.items) - limit} строк (увеличь --limit)")
-    print("-" * 110)
+    print("-" * 130)
     print("  " + plan.summary_line())
 
 
@@ -154,6 +167,24 @@ def cmd_devices(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_get_ffmpeg(args: argparse.Namespace) -> int:
+    from . import ffmpeg as ffmpeg_tools
+
+    def progress(done: int, total: int, message: str) -> None:
+        if total:
+            percent = int(done * 100 / total)
+            print(f"\r{message}: {percent}%", end="", flush=True)
+        else:
+            print(f"\r{message}: {done}", end="", flush=True)
+
+    path = ffmpeg_tools.ensure_ffmpeg(progress)
+    print()
+    print(f"ffmpeg: {path}")
+    for name, ok in ffmpeg_tools.available_encoders().items():
+        print(f"  {name}: {'да' if ok else 'нет'}")
+    return 0
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     import platform
 
@@ -176,7 +207,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         except ImportError:
             print(f"  {label}: нет")
 
-    print(f"  ffprobe: {shutil.which('ffprobe') or 'нет'}")
+    from . import ffmpeg as ffmpeg_tools
+
+    ffmpeg_path = ffmpeg_tools.find_ffmpeg()
+    print(f"  ffmpeg: {ffmpeg_path or 'нет — запусти: python -m mediasort get-ffmpeg'}")
+    if ffmpeg_path:
+        for name, ok in ffmpeg_tools.available_encoders().items():
+            print(f"    {name}: {'да' if ok else 'нет'}")
     try:
         from pymediainfo import MediaInfo
 
@@ -213,6 +250,16 @@ def build_parser() -> argparse.ArgumentParser:
                        help="копировать (по умолчанию) или переносить")
         p.add_argument("--limit", type=int, default=25, help="сколько строк показать")
         p.add_argument("--workers", type=int, default=8, help="потоков")
+        p.add_argument("--compress-video", action="store_true",
+                       help="перекодировать видео в более компактный кодек")
+        p.add_argument("--codec", choices=["hevc", "h264", "av1"], default="hevc",
+                       help="видеокодек (по умолчанию hevc)")
+        p.add_argument("--crf", type=int, default=0,
+                       help="качество видео: меньше — лучше и больше")
+        p.add_argument("--photo-format", choices=["heic", "avif", "webp", "jpeg"],
+                       help="приводить фото к одному формату")
+        p.add_argument("--photo-quality", type=int, default=90,
+                       help="качество фото 1-100 (по умолчанию 90)")
         p.set_defaults(func=func)
         if name == "scan":
             p.add_argument("--csv", help="сохранить план в CSV")
@@ -227,6 +274,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     devices = sub.add_parser("devices", help="список дисков и устройств")
     devices.set_defaults(func=cmd_devices)
+
+    get_ffmpeg = sub.add_parser("get-ffmpeg", help="скачать ffmpeg для сжатия видео")
+    get_ffmpeg.set_defaults(func=cmd_get_ffmpeg)
 
     doctor = sub.add_parser("doctor", help="проверить окружение")
     doctor.set_defaults(func=cmd_doctor)

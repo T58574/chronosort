@@ -33,7 +33,8 @@ def undo_run(run_dir: str | Path, *, progress: ProgressFn | None = None) -> Undo
     directory = Path(run_dir)
     records = [
         record for record in read_records(directory)
-        if record.get("status") == "ok" and record.get("op") in ("copy", "move", "quarantine")
+        if record.get("status") == "ok"
+        and record.get("op") in ("copy", "move", "quarantine", "transcode")
     ]
     records.reverse()
 
@@ -50,13 +51,13 @@ def undo_run(run_dir: str | Path, *, progress: ProgressFn | None = None) -> Undo
             if progress is not None:
                 progress(index, total, dst.name)
             try:
-                if action == "copy":
+                if action in ("copy", "transcode"):
                     if not dst.exists():
                         undo_log.write(f"{dst}\tуже отсутствует\n")
                         continue
                     ops.delete_verified(dst, digest)
                     result.removed += 1
-                    undo_log.write(f"{dst}\tудалена копия\n")
+                    undo_log.write(f"{dst}\tудалён результат\n")
                 else:
                     if not dst.exists():
                         raise FileNotFoundError(f"файл не найден: {dst}")
@@ -108,7 +109,10 @@ def can_undo(run_dir: str | Path) -> tuple[bool, str]:
     if undo_marker.exists():
         return False, "уже откатывался"
     records = read_records(directory)
-    if not any(r.get("status") == "ok" and r.get("op") in ("copy", "move", "quarantine")
-               for r in records):
+    if not any(
+        r.get("status") == "ok"
+        and r.get("op") in ("copy", "move", "quarantine", "transcode")
+        for r in records
+    ):
         return False, "нет операций для отката"
     return True, ""
