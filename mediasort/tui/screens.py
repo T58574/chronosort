@@ -182,9 +182,14 @@ class SetupScreen(Screen):
         codec = CODECS.get(settings.video_codec, {}).get("label", settings.video_codec)
         fmt = FORMATS.get(settings.photo_format, {}).get("label", settings.photo_format)
         workers = settings.video_workers or default_workers(settings.video_codec)
+        retry = (
+            f"подбор {settings.retry_steps}"
+            if settings.retry_steps
+            else "без подбора"
+        )
         return (
             f"{codec} · q{settings.video_crf} · потоков: {workers} · "
-            f"фото: {fmt} q{settings.photo_quality}"
+            f"фото: {fmt} q{settings.photo_quality} · {retry}"
         )
 
     def _set_hint(self, text: str) -> None:
@@ -330,6 +335,8 @@ class CompressionScreen(ModalScreen[dict]):
             )
             yield Label("Качество фото (1–100)")
             yield Input(value=str(self.current.photo_quality), id="quality", type="integer")
+            yield Label("Попыток подобрать сильнее, если файл не уменьшился (0 — сразу копия оригинала)")
+            yield Input(value=str(self.current.retry_steps), id="retry", type="integer")
             yield Label("Параллельно файлов (0 = авто)")
             yield Input(value=str(self.current.video_workers), id="workers", type="integer")
             with Horizontal(id="dialog-buttons"):
@@ -352,6 +359,7 @@ class CompressionScreen(ModalScreen[dict]):
         try:
             crf = int(self.query_one("#crf", Input).value)
             quality = int(self.query_one("#quality", Input).value)
+            retry = int(self.query_one("#retry", Input).value)
             workers = int(self.query_one("#workers", Input).value)
         except (TypeError, ValueError):
             return
@@ -361,6 +369,7 @@ class CompressionScreen(ModalScreen[dict]):
             "video_workers": max(0, workers),
             "photo_format": self.query_one("#format", Select).value,
             "photo_quality": quality,
+            "retry_steps": max(0, min(6, retry)),
         })
 
     def action_cancel(self) -> None:
@@ -979,6 +988,11 @@ class ApplyScreen(Screen):
             f"[b]{report.summary_text()}[/b]",
             f"журнал: {report.run_dir}",
         ]
+        if report.uncompressed:
+            text.append(
+                "«без сжатия» — ни одна попытка не дала выигрыша, "
+                "скопирован оригинал"
+            )
         if report.errors:
             text.append(f"[red]ошибки ({len(report.errors)}):[/red]")
             for src, error in report.errors[:8]:

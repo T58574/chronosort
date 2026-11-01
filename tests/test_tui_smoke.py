@@ -75,6 +75,28 @@ def test_tui_boots_and_builds_plan(tmp_path):
     asyncio.run(asyncio.wait_for(scenario(), timeout=30))
 
 
+def test_compression_dialog_sets_retry_steps(tmp_path):
+    """В диалоге кодека можно задать число попыток подбора."""
+
+    async def scenario():
+        app = MediaSorterApp(start_path=str(tmp_path))
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause()
+
+            app.screen.query_one("#codec", Button).press()
+            await pilot.pause()
+            dialog = app.screen
+            assert type(dialog).__name__ == "CompressionScreen"
+
+            dialog.query_one("#retry", Input).value = "2"
+            dialog.query_one("#ok", Button).press()
+            await pilot.pause()
+
+            assert app.settings.retry_steps == 2
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=30))
+
+
 def test_double_ctrl_c_quits(tmp_path):
     """Первый Ctrl+C предупреждает, второй — выходит."""
     app = MediaSorterApp(start_path=str(tmp_path))

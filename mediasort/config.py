@@ -99,6 +99,11 @@ class Settings:
     junk_policy: str = "ignore"  # ignore | quarantine
     fallback_mtime: bool = True
     verify_hash: bool = True
+    #: Если результат сжатия не меньше оригинала — пробовать более сильные
+    #: параметры (выше CRF/QP у видео, ниже качество у фото).
+    retry_stronger: bool = True
+    #: Сколько дополнительных попыток подбора. 0 — не подбирать.
+    retry_steps: int = 3
     min_size: int = 0
     include_hidden: bool = False
     follow_links: bool = False
@@ -142,6 +147,10 @@ class Settings:
         if self.photo_format not in ("heic", "avif", "webp", "jpeg"):
             raise ValueError(f"Неизвестный формат фото: {self.photo_format}")
         self.exclude = tuple(self.exclude)
+        #: Без подбора вторая попытка не имеет смысла.
+        self.retry_steps = max(0, min(6, int(self.retry_steps)))
+        if not self.retry_stronger:
+            self.retry_steps = 0
 
     # ------------------------------------------------------------------
     def validate(self) -> list[str]:

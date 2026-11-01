@@ -20,6 +20,13 @@ from .util import human_size, long_path
 
 ProgressFn = Callable[[int, int, PlanItem, str], None]
 
+#: Насколько усиливать сжатие на каждой дополнительной попытке.
+#: Видео: CRF/QP выше на 4. Фото: качество ниже на 10.
+VIDEO_CRF_STEP = 4
+PHOTO_QUALITY_STEP = 10
+VIDEO_CRF_MAX = 51
+PHOTO_QUALITY_MIN = 25
+
 
 @dataclass
 class ItemResult:
@@ -35,6 +42,8 @@ class Report:
     ok: int = 0
     failed: int = 0
     skipped: int = 0
+    #: Скопировано без сжатия: ни одна попытка не дала выигрыша.
+    uncompressed: int = 0
     bytes_copied: int = 0
     saved_bytes: int = 0
     duration: float = 0.0
@@ -46,6 +55,8 @@ class Report:
             f"готово: {self.ok} · ошибок: {self.failed} · пропущено: {self.skipped} · "
             f"{human_size(self.bytes_copied)} за {self.duration:.1f} с"
         )
+        if self.uncompressed:
+            text += f" · без сжатия: {self.uncompressed}"
         if self.saved_bytes:
             text += f" · сэкономлено {human_size(self.saved_bytes)}"
         return text
@@ -70,7 +81,9 @@ class Executor:
         self._lock = threading.Lock()
         self._done = 0
         self._total = 1
-        self._percents: dict[int, float] = {}
+        self._percents: dict[tuple[int, int], float] = {}
+        #: Занятые имена: цели плана и копии оригиналов (для уникальных имён).
+        self._claimed: set[str] = set()
         self._stop = threading.Event()
 
     def stop(self) -> None:
@@ -103,6 +116,8 @@ class Executor:
         started = time.time()
         settings = self.plan.settings
         items = [i for i in self.plan.items if i.included]
+        #: Цели плана считаем занятыми, чтобы копия оригинала не легла на чужое имя.
+        self._claimed = {str(i.dst).casefold() for i in items if i.dst}
         self._total = max(1, len(items))
         self.journal.write_meta(settings, self.plan.stats)
         self.journal.write_plan(self.plan)
@@ -125,6 +140,7 @@ class Executor:
             "copied": self.report.ok,
             "failed": self.report.failed,
             "skipped": self.report.skipped,
+            "uncompressed": self.report.uncompressed,
             "bytes": self.report.bytes_copied,
             "saved": self.report.saved_bytes,
             "errors": self.report.errors[:50],
@@ -152,7 +168,6 @@ class Executor:
 
         with self._lock:
             index = self._done + 1
-        self._percents.pop(item.seq, None)
         if self.progress is not None:
             self.progress(index, self._total, item, item.action_text)
         try:
@@ -231,40 +246,92 @@ class Executor:
         self._copy_sidecars(item)
 
     # ------------------------------------------------------------------
-    def _sub_progress(self, item: PlanItem, percent: float) -> None:
+    def _sub_progress(
+        self, item: PlanItem, percent: float, attempt: int = 1, total: int = 1
+    ) -> None:
         """Прогресс внутри одного длинного файла (кодирование видео)."""
         if self.progress is None:
             return
-        last = self._percents.get(item.seq, -1.0)
+        key = (item.seq, attempt)
+        last = self._percents.get(key, -1.0)
         if percent - last < 5:
             return
-        self._percents[item.seq] = percent
+        self._percents[key] = percent
         with self._lock:
             index = self._done + 1
-        self.progress(index, self._total, item, f"кодирование {percent:.0f}%")
+        suffix = f" · попытка {attempt}/{total}" if total > 1 else ""
+        self.progress(index, self._total, item, f"кодирование {percent:.0f}%{suffix}")
 
-    def _finish_transform(
+    # --- подбор силы сжатия ------------------------------------------
+    def _ladder(
+        self, base: int, step: int, *, stronger: bool, floor: int, ceil: int
+    ) -> list[int]:
+        """Параметры попыток: базовая настройка и до N более сильных.
+
+        ``stronger`` — усиление вверх (CRF/QP видео) или вниз (качество фото).
+        """
+        base = max(floor, min(ceil, int(base)))
+        values = [base]
+        for index in range(1, self.plan.settings.retry_steps + 1):
+            value = base + step * index if stronger else base - step * index
+            value = max(floor, min(ceil, value))
+            if value != values[-1]:
+                values.append(value)
+        return values
+
+    def _video_attempts(self) -> list[int]:
+        return self._ladder(
+            self.plan.settings.video_crf, VIDEO_CRF_STEP,
+            stronger=True, floor=0, ceil=VIDEO_CRF_MAX,
+        )
+
+    def _photo_attempts(self) -> list[int]:
+        return self._ladder(
+            self.plan.settings.photo_quality, PHOTO_QUALITY_STEP,
+            stronger=False, floor=PHOTO_QUALITY_MIN, ceil=100,
+        )
+
+    def _is_gain(self, item: PlanItem, new_size: int) -> bool:
+        """Стоит ли брать этот результат: меньше оригинала (или проверка выключена)."""
+        if not self.plan.settings.keep_if_bigger:
+            return True
+        return new_size < item.size
+
+    @staticmethod
+    def _discard(path: Path) -> None:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+    def _note_loss(
+        self, item: PlanItem, param: str, value: int, new_size: int,
+        attempt: int, total: int,
+    ) -> None:
+        """Записать в журнал попытку, которая не дала выигрыша."""
+        self.journal.write({
+            "op": "transcode", "seq": item.seq, "src": str(item.src),
+            "status": "retry", "param": param, "value": value,
+            "attempt": attempt, "attempts": total,
+            "size_before": item.size, "size": new_size,
+            "reason": "сжатие не дало выигрыша — пробую сильнее",
+        })
+        if self.progress is not None:
+            with self._lock:
+                index = self._done + 1
+            label = "CRF" if item.transform == "video" else "качество"
+            self.progress(
+                index, self._total, item,
+                f"подбор {attempt}/{total}: {label} {value} не выиграл",
+            )
+
+    def _place_transform(
         self, item: PlanItem, temp: Path, new_size: int, codec: str,
         extra: dict | None = None,
     ) -> None:
         """Поставить готовый файл на место, записать в журнал, учесть экономию."""
         assert item.dst is not None
         extra = extra or {}
-        if self.plan.settings.keep_if_bigger and new_size >= item.size:
-            try:
-                temp.unlink()
-            except OSError:
-                pass
-            with self._lock:
-                self.report.skipped += 1
-            self.journal.write({
-                "op": "transcode", "seq": item.seq, "src": str(item.src),
-                "dst": str(item.dst), "status": "skipped",
-                "reason": "сжатие не дало выигрыша", "size_before": item.size,
-                "size": new_size, "codec": codec,
-            })
-            return
-
         if item.dst.exists():
             raise FileExistsError(f"цель уже существует: {item.dst}")
         ops.ensure_parent(item.dst)
@@ -282,6 +349,69 @@ class Executor:
             "codec": codec, "kind": item.kind, **extra,
         })
 
+    # --- копия оригинала, если сжатие не выиграло ---------------------
+    def _free_destination(self, item: PlanItem) -> Path:
+        """Свободное имя с расширением источника.
+
+        JPEG не должен лежать под именем `.avif`, а webm — под именем `.mp4`:
+        иначе файл просто не откроется. Имя не должно совпасть и с целями
+        других файлов плана, которые ещё не записаны.
+        """
+        assert item.dst is not None
+        planned = item.dst
+        suffix = item.src.suffix
+        candidate = (
+            planned
+            if planned.suffix.casefold() == suffix.casefold()
+            else planned.with_suffix(suffix)
+        )
+
+        def taken(path: Path) -> bool:
+            if path.exists():
+                return True
+            key = str(path).casefold()
+            return key != str(planned).casefold() and key in self._claimed
+
+        with self._lock:
+            chosen = candidate
+            if taken(chosen):
+                number = 1
+                while True:
+                    alternative = candidate.with_name(
+                        f"{candidate.stem}_{number}{candidate.suffix}"
+                    )
+                    if not taken(alternative):
+                        chosen = alternative
+                        break
+                    number += 1
+            self._claimed.add(str(chosen).casefold())
+        return chosen
+
+    def _copy_original(self, item: PlanItem, losses: list[dict]) -> None:
+        """Ни одна попытка не дала выигрыша — копируем оригинал как есть."""
+        assert item.dst is not None
+        destination = self._free_destination(item)
+        digest = ops.copy_file(
+            item.src, destination, verify=self.plan.settings.verify_hash
+        )
+        item.dst = destination
+        with self._lock:
+            self.report.ok += 1
+            self.report.uncompressed += 1
+            self.report.bytes_copied += item.size
+        self.journal.write({
+            "op": "copy", "seq": item.seq, "src": str(item.src),
+            "dst": str(destination), "size": item.size, "status": "ok",
+            "hash": digest, "kind": item.kind,
+            "reason": "сжатие не дало выигрыша — скопирован оригинал",
+            "attempts": losses,
+        })
+        if self.progress is not None:
+            with self._lock:
+                index = self._done + 1
+            self.progress(index, self._total, item, "копирую оригинал без сжатия")
+
+    # --- перекодирование ---------------------------------------------
     def _transcode_video(self, item: PlanItem) -> None:
         from . import ffmpeg as ff
 
@@ -289,29 +419,46 @@ class Executor:
         settings = self.plan.settings
         ops.ensure_parent(item.dst)
         duration = item.meta.duration if item.meta else 0.0
-        temp = item.dst.with_name(f".{item.dst.stem}.part-{uuid.uuid4().hex[:8]}.mp4")
-        try:
-            result = ff.encode_video(
-                item.src,
-                temp,
-                codec=settings.video_codec,
-                crf=settings.video_crf,
-                preset=settings.video_preset,
-                max_height=settings.video_max_height,
-                duration=duration,
-                progress=lambda percent: self._sub_progress(item, percent),
+        attempts = self._video_attempts()
+        losses: list[dict] = []
+
+        for number, crf in enumerate(attempts, start=1):
+            temp = item.dst.with_name(
+                f".{item.dst.stem}.part-{uuid.uuid4().hex[:8]}.mp4"
             )
-            self._finish_transform(
-                item, temp, int(result["size"]), result["codec"],
-                extra={"audio_dropped": bool(result.get("audio_dropped"))},
-            )
-        except BaseException:
             try:
-                if temp.exists():
-                    temp.unlink()
-            except OSError:
-                pass
-            raise
+                result = ff.encode_video(
+                    item.src,
+                    temp,
+                    codec=settings.video_codec,
+                    crf=crf,
+                    preset=settings.video_preset,
+                    max_height=settings.video_max_height,
+                    duration=duration,
+                    progress=lambda percent, n=number, total=len(attempts): (
+                        self._sub_progress(item, percent, n, total)
+                    ),
+                )
+            except BaseException:
+                self._discard(temp)
+                raise
+
+            new_size = int(result["size"])
+            if self._is_gain(item, new_size):
+                self._place_transform(
+                    item, temp, new_size, result["codec"],
+                    extra={
+                        "audio_dropped": bool(result.get("audio_dropped")),
+                        "crf": crf,
+                        "attempts": number,
+                    },
+                )
+                return
+            self._discard(temp)
+            losses.append({"crf": crf, "size": new_size})
+            self._note_loss(item, "crf", crf, new_size, number, len(attempts))
+
+        self._copy_original(item, losses)
 
     def _transcode_photo(self, item: PlanItem) -> None:
         from . import imageconvert
@@ -319,27 +466,37 @@ class Executor:
         assert item.dst is not None
         settings = self.plan.settings
         ops.ensure_parent(item.dst)
-        temp = item.dst.with_name(
-            f".{item.dst.stem}.part-{uuid.uuid4().hex[:8]}{item.dst.suffix}"
-        )
-        try:
-            result = imageconvert.convert(
-                item.src,
-                temp,
-                fmt=settings.photo_format,
-                quality=settings.photo_quality,
-                max_dimension=settings.photo_max_dimension,
+        attempts = self._photo_attempts()
+        losses: list[dict] = []
+
+        for number, quality in enumerate(attempts, start=1):
+            temp = item.dst.with_name(
+                f".{item.dst.stem}.part-{uuid.uuid4().hex[:8]}{item.dst.suffix}"
             )
-            self._finish_transform(
-                item, temp, int(result["size"]), settings.photo_format
-            )
-        except BaseException:
             try:
-                if temp.exists():
-                    temp.unlink()
-            except OSError:
-                pass
-            raise
+                result = imageconvert.convert(
+                    item.src,
+                    temp,
+                    fmt=settings.photo_format,
+                    quality=quality,
+                    max_dimension=settings.photo_max_dimension,
+                )
+            except BaseException:
+                self._discard(temp)
+                raise
+
+            new_size = int(result["size"])
+            if self._is_gain(item, new_size):
+                self._place_transform(
+                    item, temp, new_size, settings.photo_format,
+                    extra={"quality": quality, "attempts": number},
+                )
+                return
+            self._discard(temp)
+            losses.append({"quality": quality, "size": new_size})
+            self._note_loss(item, "quality", quality, new_size, number, len(attempts))
+
+        self._copy_original(item, losses)
 
     def _copy_sidecars(self, item: PlanItem) -> None:
         verify = self.plan.settings.verify_hash

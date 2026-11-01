@@ -53,6 +53,7 @@ def _settings(args: argparse.Namespace) -> Settings:
         photo_convert=bool(getattr(args, "photo_format", None)),
         photo_format=getattr(args, "photo_format", None) or "avif",
         photo_quality=getattr(args, "photo_quality", 80),
+        retry_steps=getattr(args, "retry_steps", 3),
     )
     crf = getattr(args, "crf", 0)
     if crf:
@@ -284,6 +285,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="приводить фото к одному формату")
         p.add_argument("--photo-quality", type=int, default=80,
                        help="качество фото 1-100 (по умолчанию 80)")
+        p.add_argument("--retry-steps", type=int, default=3,
+                       help="сколько раз пробовать сильнее, если файл не уменьшился "
+                            "(0 — сразу копировать оригинал)")
         p.set_defaults(func=func)
         if name == "scan":
             p.add_argument("--csv", help="сохранить план в CSV")
