@@ -73,3 +73,21 @@ def test_tui_boots_and_builds_plan(tmp_path):
             assert type(app.screen).__name__ == "ReviewScreen"
 
     asyncio.run(asyncio.wait_for(scenario(), timeout=30))
+
+
+def test_double_ctrl_c_quits(tmp_path):
+    """Первый Ctrl+C предупреждает, второй — выходит."""
+    app = MediaSorterApp(start_path=str(tmp_path))
+
+    async def scenario():
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            await pilot.press("ctrl+c")
+            await pilot.pause()
+            assert app._exit is False
+
+            await pilot.press("ctrl+c")
+            await pilot.pause(0.2)
+            assert app._exit is True
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=20))

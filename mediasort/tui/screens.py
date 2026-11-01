@@ -176,14 +176,15 @@ class SetupScreen(Screen):
 
     def _compression_summary(self) -> str:
         settings = _app(self).settings
-        from ..ffmpeg import CODECS
+        from ..ffmpeg import CODECS, default_workers
         from ..imageconvert import FORMATS
 
         codec = CODECS.get(settings.video_codec, {}).get("label", settings.video_codec)
         fmt = FORMATS.get(settings.photo_format, {}).get("label", settings.photo_format)
+        workers = settings.video_workers or default_workers(settings.video_codec)
         return (
-            f"видео: {codec} · CRF {settings.video_crf} · "
-            f"фото: {fmt} · q{settings.photo_quality}"
+            f"{codec} · q{settings.video_crf} · потоков: {workers} · "
+            f"фото: {fmt} q{settings.photo_quality}"
         )
 
     def _set_hint(self, text: str) -> None:
@@ -268,7 +269,7 @@ class SetupScreen(Screen):
         self.query_one("#source", Input).focus()
 
     def action_quit(self) -> None:
-        self.app.exit()
+        _app(self).action_quit()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         button_id = event.button.id
@@ -283,7 +284,7 @@ class SetupScreen(Screen):
         elif button_id == "ffmpeg":
             self.action_get_ffmpeg()
         elif button_id == "quit":
-            self.app.exit()
+            _app(self).action_quit()
 
 
 # ======================================================================
@@ -297,23 +298,29 @@ class CompressionScreen(ModalScreen[dict]):
         self.current = settings
 
     def compose(self) -> ComposeResult:
-        from ..ffmpeg import CODECS, available_encoders
+        from ..ffmpeg import CODECS, usable_encoders
         from ..imageconvert import FORMATS
 
-        encoders = available_encoders()
+        encoders = usable_encoders()
         codec_names = [name for name in CODECS if encoders.get(name, False)] or ["hevc"]
+        selected = self.current.video_codec
+        if selected not in codec_names:
+            # Если есть рабочий GPU-энкодер, по умолчанию предлагаем его.
+            selected = "hevc_amf" if "hevc_amf" in codec_names else codec_names[0]
+        crf_value = self.current.video_crf
+        if selected != self.current.video_codec:
+            crf_value = CODECS[selected]["default"]
         with Vertical(id="dialog"):
             yield Static("Сжатие: кодек и качество", id="dialog-title")
-            yield Label("Видеокодек")
+            yield Label("Видеокодек (GPU кодирует в разы быстрее)")
             yield Select(
                 [(CODECS[name]["label"], name) for name in codec_names],
-                value=self.current.video_codec if self.current.video_codec in codec_names
-                else codec_names[0],
+                value=selected,
                 allow_blank=False,
                 id="codec",
             )
-            yield Label("CRF видео: меньше — лучше качество и больше файл")
-            yield Input(value=str(self.current.video_crf), id="crf", type="integer")
+            yield Label("CRF/QP видео: меньше — лучше качество и больше файл")
+            yield Input(value=str(crf_value), id="crf", type="integer")
             yield Label("Формат фотографий")
             yield Select(
                 [(params["label"], name) for name, params in FORMATS.items()],
@@ -323,9 +330,20 @@ class CompressionScreen(ModalScreen[dict]):
             )
             yield Label("Качество фото (1–100)")
             yield Input(value=str(self.current.photo_quality), id="quality", type="integer")
+            yield Label("Параллельно файлов (0 = авто)")
+            yield Input(value=str(self.current.video_workers), id="workers", type="integer")
             with Horizontal(id="dialog-buttons"):
                 yield Button("Отмена", id="cancel", variant="error")
                 yield Button("Сохранить", id="ok", variant="success")
+
+    def on_select_changed(self, event: Select.Changed) -> None:
+        if event.select.id != "codec":
+            return
+        from ..ffmpeg import CODECS
+
+        params = CODECS.get(str(event.value))
+        if params:
+            self.query_one("#crf", Input).value = str(params["default"])
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id != "ok":
@@ -334,11 +352,13 @@ class CompressionScreen(ModalScreen[dict]):
         try:
             crf = int(self.query_one("#crf", Input).value)
             quality = int(self.query_one("#quality", Input).value)
+            workers = int(self.query_one("#workers", Input).value)
         except (TypeError, ValueError):
             return
         self.dismiss({
             "video_codec": self.query_one("#codec", Select).value,
             "video_crf": crf,
+            "video_workers": max(0, workers),
             "photo_format": self.query_one("#format", Select).value,
             "photo_quality": quality,
         })
@@ -606,7 +626,7 @@ class ScanScreen(Screen):
         self.app.pop_screen()
 
     def action_quit(self) -> None:
-        self.app.exit()
+        _app(self).action_quit()
 
 
 # ======================================================================
@@ -893,6 +913,11 @@ class ApplyScreen(Screen):
             yield Static("старт…", id="status")
             yield RichLog(id="apply-log", markup=False, max_lines=600)
             yield Static("", id="report")
+            yield Static(
+                "Ctrl+C дважды — остановить кодирование и выйти. "
+                "Ctrl+Q — выйти сразу.",
+                id="note",
+            )
             with Horizontal(id="buttons"):
                 yield Button("История / откат", id="history", disabled=True)
                 yield Button("Новая сортировка", id="again", disabled=True)
@@ -924,6 +949,7 @@ class ApplyScreen(Screen):
             )
 
     def _work(self) -> None:
+        app = _app(self)
         try:
             with ProcessLock(state_root() / "locks" / f"{self.plan.run_id}.lock"):
                 with Journal(self.plan.run_id) as journal:
@@ -934,12 +960,16 @@ class ApplyScreen(Screen):
                             self._progress, index, total, item, text
                         ),
                     )
+                    app.active_executor = executor
                     report = executor.run()
             self.app.call_from_thread(self._done, report)
         except LockError as exc:
             self.app.call_from_thread(self._failed, str(exc))
         except Exception as exc:
             self.app.call_from_thread(self._failed, f"{exc.__class__.__name__}: {exc}")
+        finally:
+            if app.active_executor is not None:
+                app.active_executor = None
 
     def _done(self, report) -> None:
         self._report = report
@@ -973,10 +1003,10 @@ class ApplyScreen(Screen):
             self.app.pop_screen()
             self.app.pop_screen()
         elif button_id == "quit":
-            self.app.exit()
+            _app(self).action_quit()
 
     def action_quit(self) -> None:
-        self.app.exit()
+        _app(self).action_quit()
 
 
 # ======================================================================

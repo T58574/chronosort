@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,6 +37,7 @@ class Journal:
         self.path = self.root / "journal.jsonl"
         self._handle = None
         self._count = 0
+        self._lock = threading.Lock()
 
     def open(self) -> "Journal":
         self._handle = open(self.path, "a", encoding="utf-8")
@@ -56,15 +58,20 @@ class Journal:
 
     # ------------------------------------------------------------------
     def write(self, record: dict[str, Any]) -> None:
-        """Дописать запись и сбросить на диск (переживает падение)."""
-        if self._handle is None:
-            self.open()
+        """Дописать запись и сбросить на диск (переживает падение).
+
+        Потокобезопасно: параллельная очередь кодирования пишет из
+        нескольких потоков сразу.
+        """
         record = {"ts": time.time(), **record}
-        assert self._handle is not None
-        self._handle.write(json.dumps(record, ensure_ascii=False) + "\n")
-        self._handle.flush()
-        os.fsync(self._handle.fileno())
-        self._count += 1
+        with self._lock:
+            if self._handle is None:
+                self.open()
+            assert self._handle is not None
+            self._handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+            self._handle.flush()
+            os.fsync(self._handle.fileno())
+            self._count += 1
 
     def write_meta(self, settings: Settings, stats: dict[str, Any]) -> None:
         payload = {

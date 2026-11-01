@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import os
+import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from . import ffmpeg as ffmpeg_tools
 from . import ops
 from .hashing import full_hash
 from .journal import Journal
@@ -57,40 +60,65 @@ class Executor:
         journal: Journal,
         *,
         progress: ProgressFn | None = None,
+        workers: int | None = None,
     ) -> None:
         self.plan = plan
         self.journal = journal
         self.progress = progress
+        self.workers = self._resolve_workers(workers)
         self.report = Report(run_id=plan.run_id, run_dir=journal.root)
-        self._current: tuple[int, int] = (0, 0)
-        self._last_percent = -1.0
+        self._lock = threading.Lock()
+        self._done = 0
+        self._total = 1
+        self._percents: dict[int, float] = {}
+        self._stop = threading.Event()
+
+    def stop(self) -> None:
+        """Остановить прогон: пометить отмену и погасить все ffmpeg."""
+        self._stop.set()
+        try:
+            ffmpeg_tools.terminate_all()
+        except Exception:
+            pass
+
+    @property
+    def stopped(self) -> bool:
+        return self._stop.is_set()
+
+    def _resolve_workers(self, requested: int | None) -> int:
+        """Параллельность: явная настройка → авто (GPU 3, CPU 1)."""
+        if requested is not None:
+            return max(1, int(requested))
+        settings = self.plan.settings
+        if settings.video_workers:
+            return max(1, settings.video_workers)
+        has_transforms = any(
+            item.transform for item in self.plan.items if item.included
+        )
+        if not has_transforms:
+            return 1
+        return ffmpeg_tools.default_workers(settings.video_codec)
 
     def run(self) -> Report:
         started = time.time()
         settings = self.plan.settings
         items = [i for i in self.plan.items if i.included]
-        total = max(1, len(items))
+        self._total = max(1, len(items))
         self.journal.write_meta(settings, self.plan.stats)
         self.journal.write_plan(self.plan)
-        self.journal.write({"op": "run_start", "total": len(items), "mode": settings.mode})
+        self.journal.write({
+            "op": "run_start", "total": len(items), "mode": settings.mode,
+            "workers": self.workers,
+        })
 
-        for index, item in enumerate(items, start=1):
-            self._current = (index, total)
-            self._last_percent = -1.0
-            if self.progress is not None:
-                self.progress(index, total, item, item.action_text)
-            try:
-                self._apply(item)
-            except Exception as exc:  # ошибка одного файла не рушит прогон
-                message = f"{exc.__class__.__name__}: {exc}"
-                self.report.failed += 1
-                self.report.errors.append((str(item.src), message))
-                item.error = message
-                self.journal.write({
-                    "op": item.action, "seq": item.seq, "src": str(item.src),
-                    "dst": str(item.dst) if item.dst else None, "status": "failed",
-                    "error": message,
-                })
+        if self.workers <= 1:
+            for item in items:
+                self._process(item)
+        else:
+            with ThreadPoolExecutor(max_workers=self.workers) as pool:
+                futures = [pool.submit(self._process, item) for item in items]
+                for future in as_completed(futures):
+                    future.result()
 
         self.report.duration = time.time() - started
         summary = {
@@ -98,17 +126,69 @@ class Executor:
             "failed": self.report.failed,
             "skipped": self.report.skipped,
             "bytes": self.report.bytes_copied,
+            "saved": self.report.saved_bytes,
             "errors": self.report.errors[:50],
+            "workers": self.workers,
         }
         status = "ok" if self.report.failed == 0 else "partial"
+        if self._stop.is_set():
+            status = "cancelled"
         self.journal.finish(status, summary)
         self.journal.write({"op": "run_finish", "status": status, **summary})
         return self.report
 
     # ------------------------------------------------------------------
+    def _process(self, item: PlanItem) -> None:
+        if self._stop.is_set():
+            with self._lock:
+                self.report.skipped += 1
+            self.journal.write({
+                "op": item.action, "seq": item.seq, "src": str(item.src),
+                "status": "cancelled", "reason": "остановлено пользователем",
+            })
+            with self._lock:
+                self._done += 1
+            return
+
+        with self._lock:
+            index = self._done + 1
+        self._percents.pop(item.seq, None)
+        if self.progress is not None:
+            self.progress(index, self._total, item, item.action_text)
+        try:
+            self._apply(item)
+        except Exception as exc:  # ошибка одного файла не рушит прогон
+            self._record_failure(item, exc)
+        finally:
+            with self._lock:
+                self._done += 1
+
+    def _record_failure(self, item: PlanItem, exc: Exception) -> None:
+        message = f"{exc.__class__.__name__}: {exc}"
+        if self._stop.is_set():
+            # Процесс убили по команде остановки — это не ошибка.
+            with self._lock:
+                self.report.skipped += 1
+            self.journal.write({
+                "op": item.action, "seq": item.seq, "src": str(item.src),
+                "status": "cancelled", "error": message,
+            })
+            return
+        with self._lock:
+            self.report.failed += 1
+            self.report.errors.append((str(item.src), message))
+        item.error = message
+        self.journal.write({
+            "op": item.action, "seq": item.seq, "src": str(item.src),
+            "dst": str(item.dst) if item.dst else None, "status": "failed",
+            "error": message,
+        })
+
+    # ------------------------------------------------------------------
     def _apply(self, item: PlanItem) -> None:
         if item.action == "skip":
-            self.report.skipped += 1
+            with self._lock:
+                self.report.skipped += 1
             self.journal.write({
                 "op": "skip", "seq": item.seq, "src": str(item.src),
                 "reason": item.reason, "status": "ok",
@@ -139,8 +219,9 @@ class Executor:
             else:
                 raise ValueError(f"неизвестное действие: {item.action}")
 
-            self.report.ok += 1
-            self.report.bytes_copied += item.size
+            with self._lock:
+                self.report.ok += 1
+                self.report.bytes_copied += item.size
             self.journal.write({
                 "op": item.action, "seq": item.seq, "src": str(item.src),
                 "dst": str(item.dst), "size": item.size, "status": "ok",
@@ -154,11 +235,13 @@ class Executor:
         """Прогресс внутри одного длинного файла (кодирование видео)."""
         if self.progress is None:
             return
-        if percent - self._last_percent < 5:
+        last = self._percents.get(item.seq, -1.0)
+        if percent - last < 5:
             return
-        self._last_percent = percent
-        index, total = self._current
-        self.progress(index, total, item, f"кодирование {percent:.0f}%")
+        self._percents[item.seq] = percent
+        with self._lock:
+            index = self._done + 1
+        self.progress(index, self._total, item, f"кодирование {percent:.0f}%")
 
     def _finish_transform(
         self, item: PlanItem, temp: Path, new_size: int, codec: str
@@ -170,7 +253,8 @@ class Executor:
                 temp.unlink()
             except OSError:
                 pass
-            self.report.skipped += 1
+            with self._lock:
+                self.report.skipped += 1
             self.journal.write({
                 "op": "transcode", "seq": item.seq, "src": str(item.src),
                 "dst": str(item.dst), "status": "skipped",
@@ -185,9 +269,10 @@ class Executor:
         os.rename(long_path(temp), long_path(item.dst))
 
         digest = full_hash(item.dst)
-        self.report.ok += 1
-        self.report.bytes_copied += new_size
-        self.report.saved_bytes += max(0, item.size - new_size)
+        with self._lock:
+            self.report.ok += 1
+            self.report.bytes_copied += new_size
+            self.report.saved_bytes += max(0, item.size - new_size)
         self.journal.write({
             "op": "transcode", "seq": item.seq, "src": str(item.src),
             "dst": str(item.dst), "status": "ok", "hash": digest,
@@ -265,7 +350,8 @@ class Executor:
                     "kind": "sidecar",
                 })
             except Exception as exc:
-                self.report.errors.append((str(side_src), str(exc)))
+                with self._lock:
+                    self.report.errors.append((str(side_src), str(exc)))
                 self.journal.write({
                     "op": item.action, "seq": item.seq, "src": str(side_src),
                     "dst": str(side_dst), "status": "failed", "error": str(exc),

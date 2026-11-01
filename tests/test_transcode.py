@@ -67,7 +67,7 @@ def test_planner_marks_video_for_compression(sample_video, tmp_path):
 
     assert item.transform == "video"
     assert item.dst is not None and item.dst.suffix == ".mp4"
-    assert "HEVC" in item.action_text
+    assert "H.265" in item.action_text
 
 
 def test_encode_produces_playable_file(sample_video, tmp_path):

@@ -21,6 +21,13 @@ DEFAULT_SUBDIR = "_Sorted"
 #: Пресет «только сжать»: сюда складывается результат.
 DEFAULT_COMPRESS_SUBDIR = "_Compressed"
 
+#: Допустимые видеокодеки (подробности — в ffmpeg.CODECS).
+VIDEO_CODECS = (
+    "hevc", "h264", "av1",
+    "hevc_amf", "av1_amf", "h264_amf",
+    "hevc_nvenc", "av1_nvenc", "h264_nvenc",
+)
+
 
 def state_root() -> Path:
     """Каталог состояния: журналы, индекс, логи, блокировки.
@@ -104,6 +111,8 @@ class Settings:
     video_preset: str = "medium"
     video_max_height: int = 0
     video_min_size_mb: int = 0
+    #: Сколько файлов кодировать одновременно (0 = авто: 3 для GPU, 1 для CPU).
+    video_workers: int = 0
     #: Приводить фото к одному формату.
     photo_convert: bool = False
     photo_format: str = "avif"  # avif | heic | webp | jpeg
@@ -128,7 +137,7 @@ class Settings:
             self.mode = "copy"
         if self.junk_policy not in ("ignore", "quarantine"):
             raise ValueError(f"Неизвестная политика для мусора: {self.junk_policy}")
-        if self.video_codec not in ("hevc", "h264", "av1"):
+        if self.video_codec not in VIDEO_CODECS:
             raise ValueError(f"Неизвестный видеокодек: {self.video_codec}")
         if self.photo_format not in ("heic", "avif", "webp", "jpeg"):
             raise ValueError(f"Неизвестный формат фото: {self.photo_format}")
@@ -175,10 +184,10 @@ class Settings:
                     errors.append(
                         "Для сжатия видео нужен ffmpeg: python -m mediasort get-ffmpeg"
                     )
-                elif not ffmpeg_tools.available_encoders().get(self.video_codec, False):
+                elif not ffmpeg_tools.encoder_works(self.video_codec):
                     errors.append(
-                        f"В этой сборке ffmpeg нет энкодера для «{self.video_codec}». "
-                        "Выбери hevc или h264."
+                        f"Кодек «{self.video_codec}» недоступен на этой машине. "
+                        "Выбери другой в «Кодек и качество»."
                     )
             except Exception:
                 pass

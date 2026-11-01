@@ -12,7 +12,13 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .config import DEFAULT_COMPRESS_SUBDIR, DEFAULT_SUBDIR, Settings, state_root
+from .config import (
+    DEFAULT_COMPRESS_SUBDIR,
+    DEFAULT_SUBDIR,
+    VIDEO_CODECS,
+    Settings,
+    state_root,
+)
 from .db import Cache
 from .executor import Executor
 from .journal import Journal, list_runs
@@ -43,6 +49,7 @@ def _settings(args: argparse.Namespace) -> Settings:
         compress_video=getattr(args, "compress_video", False)
         or (preset == "compress" and not getattr(args, "no_video", False)),
         video_codec=getattr(args, "codec", "hevc"),
+        video_workers=getattr(args, "parallel", 0),
         photo_convert=bool(getattr(args, "photo_format", None)),
         photo_format=getattr(args, "photo_format", None) or "avif",
         photo_quality=getattr(args, "photo_quality", 80),
@@ -220,8 +227,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     ffmpeg_path = ffmpeg_tools.find_ffmpeg()
     print(f"  ffmpeg: {ffmpeg_path or 'нет — запусти: python -m mediasort get-ffmpeg'}")
     if ffmpeg_path:
-        for name, ok in ffmpeg_tools.available_encoders().items():
-            print(f"    {name}: {'да' if ok else 'нет'}")
+        for name, ok in ffmpeg_tools.usable_encoders().items():
+            mark = "да" if ok else "—"
+            print(f"    {name}: {mark}")
     try:
         from pymediainfo import MediaInfo
 
@@ -266,8 +274,10 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--workers", type=int, default=8, help="потоков")
         p.add_argument("--compress-video", action="store_true",
                        help="перекодировать видео в более компактный кодек")
-        p.add_argument("--codec", choices=["hevc", "h264", "av1"], default="hevc",
-                       help="видеокодек (по умолчанию hevc)")
+        p.add_argument("--codec", choices=list(VIDEO_CODECS), default="hevc",
+                       help="видеокодек: hevc/h264/av1 (CPU) или *_amf/*_nvenc (GPU)")
+        p.add_argument("--parallel", type=int, default=0,
+                       help="сколько файлов кодировать сразу (0 = авто)")
         p.add_argument("--crf", type=int, default=0,
                        help="качество видео: меньше — лучше и больше")
         p.add_argument("--photo-format", choices=["heic", "avif", "webp", "jpeg"],
