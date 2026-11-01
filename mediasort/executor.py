@@ -244,10 +244,12 @@ class Executor:
         self.progress(index, self._total, item, f"кодирование {percent:.0f}%")
 
     def _finish_transform(
-        self, item: PlanItem, temp: Path, new_size: int, codec: str
+        self, item: PlanItem, temp: Path, new_size: int, codec: str,
+        extra: dict | None = None,
     ) -> None:
         """Поставить готовый файл на место, записать в журнал, учесть экономию."""
         assert item.dst is not None
+        extra = extra or {}
         if self.plan.settings.keep_if_bigger and new_size >= item.size:
             try:
                 temp.unlink()
@@ -277,7 +279,7 @@ class Executor:
             "op": "transcode", "seq": item.seq, "src": str(item.src),
             "dst": str(item.dst), "status": "ok", "hash": digest,
             "size": new_size, "size_before": item.size,
-            "codec": codec, "kind": item.kind,
+            "codec": codec, "kind": item.kind, **extra,
         })
 
     def _transcode_video(self, item: PlanItem) -> None:
@@ -299,7 +301,10 @@ class Executor:
                 duration=duration,
                 progress=lambda percent: self._sub_progress(item, percent),
             )
-            self._finish_transform(item, temp, int(result["size"]), result["codec"])
+            self._finish_transform(
+                item, temp, int(result["size"]), result["codec"],
+                extra={"audio_dropped": bool(result.get("audio_dropped"))},
+            )
         except BaseException:
             try:
                 if temp.exists():

@@ -80,3 +80,21 @@ def test_unknown_format_rejected(tmp_path):
     src = make_colorful(tmp_path / "src.jpg")
     with pytest.raises(imageconvert.ConversionError):
         imageconvert.convert(src, tmp_path / "out.xxx", fmt="xxx")
+
+
+def test_exif_orientation_is_baked_into_pixels(tmp_path):
+    """Поворот EXIF не должен выглядеть как «изображение испорчено»."""
+    src = tmp_path / "rotated.jpg"
+    image = Image.new("RGB", (400, 200))
+    for x in range(400):
+        for y in range(0, 200, 5):
+            image.putpixel((x, y), (x % 256, y % 256, (x * y) % 256))
+    exif = image.getexif()
+    exif[274] = 6  # повернуть на 90°
+    image.save(src, exif=exif, quality=95)
+
+    result = imageconvert.convert(src, tmp_path / "out.avif", fmt="avif", quality=80)
+
+    assert (result["width"], result["height"]) == (200, 400)
+    with Image.open(tmp_path / "out.avif") as check:
+        assert check.getexif().get(274) in (0, 1, None)

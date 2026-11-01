@@ -387,6 +387,75 @@ def _video_args(codec: str, crf: int, preset: str) -> list[str]:
     return ["-c:v", encoder, "-crf", str(crf), *(_preset_args(codec, preset))]
 
 
+_DECODER_CACHE: dict[str, set[str]] = {}
+
+
+def _decoder_names(ffmpeg: Path) -> set[str]:
+    """Имена аудиодекодеров, которые есть в этой сборке ffmpeg."""
+    try:
+        key = f"{ffmpeg}:{ffmpeg.stat().st_mtime_ns}"
+    except OSError:
+        key = str(ffmpeg)
+    cached = _DECODER_CACHE.get(key)
+    if cached is not None:
+        return cached
+    names: set[str] = set()
+    try:
+        completed = subprocess.run(
+            [str(ffmpeg), "-hide_banner", "-decoders"],
+            capture_output=True, text=True, timeout=30,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        for line in (completed.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].startswith("A") and "D" in parts[0]:
+                names.add(parts[1].lower())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    _DECODER_CACHE[key] = names
+    return names
+
+
+def pick_audio_stream(source: str | Path, ffmpeg: Path) -> int | None:
+    """Первый аудиопоток, который эта сборка умеет декодировать.
+
+    У видео с iPhone бывает дорожка apple_apac (пространственный звук),
+    декодера для неё нет — если её замапить, ffmpeg падает с
+    «Invalid argument». Поэтому выбираем только понятный поток.
+    """
+    import json
+
+    probe = find_ffprobe()
+    if probe is None:
+        return 0
+    try:
+        completed = subprocess.run(
+            [
+                str(probe), "-v", "error", "-select_streams", "a",
+                "-show_entries", "stream=index,codec_name", "-of", "json",
+                str(source),
+            ],
+            capture_output=True, text=True, timeout=60,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    if completed.returncode != 0:
+        return 0
+    try:
+        streams = json.loads(completed.stdout or "{}").get("streams") or []
+    except ValueError:
+        return 0
+    if not streams:
+        return None
+    decoders = _decoder_names(ffmpeg)
+    for ordinal, stream in enumerate(streams):
+        codec = str(stream.get("codec_name") or "").lower()
+        if not decoders or codec in decoders:
+            return ordinal
+    return None
+
+
 def build_command(
     ffmpeg: Path,
     src: Path,
@@ -397,26 +466,80 @@ def build_command(
     preset: str = "medium",
     max_height: int = 0,
     audio_bitrate: str = "160k",
+    audio_stream: int | None = 0,
 ) -> list[str]:
     params = CODECS[codec]
     args = [
         str(ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-n",
         "-i", str(src),
-        "-map", "0:v:0", "-map", "0:a?",
+        "-map", "0:v:0",
         "-map_metadata", "0",
         *_video_args(codec, crf, preset),
         *params["tag"],
     ]
+    if audio_stream is None:
+        args += ["-an"]
+    else:
+        args += ["-map", f"0:a:{audio_stream}?", "-c:a", "aac", "-b:a", audio_bitrate]
     if max_height and max_height > 0:
         args += ["-vf", f"scale=-2:{max_height}"]
     args += [
-        "-c:a", "aac", "-b:a", audio_bitrate,
         "-movflags", "+faststart",
         "-f", "mp4",
         "-progress", "pipe:1", "-nostats",
         str(dst),
     ]
     return args
+
+
+def _execute(
+    command: list[str],
+    target: Path,
+    duration: float,
+    progress: Callable[[float], None] | None,
+    cancel: Callable[[], bool] | None,
+) -> None:
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=CREATE_NO_WINDOW,
+    )
+    _register(process)
+    error = ""
+    try:
+        assert process.stdout is not None
+        for line in process.stdout:
+            if cancel is not None and cancel():
+                process.terminate()
+                break
+            key, _, value = line.strip().partition("=")
+            if key in ("out_time_ms", "out_time_us") and duration > 0:
+                try:
+                    seconds = float(value) / 1_000_000
+                except ValueError:
+                    continue
+                if progress is not None:
+                    progress(min(99.0, seconds / duration * 100))
+        process.wait()
+        if process.stderr is not None:
+            error = process.stderr.read() or ""
+    finally:
+        _unregister(process)
+
+    if process.returncode != 0:
+        if target.exists():
+            try:
+                target.unlink()
+            except OSError:
+                pass
+        raise RuntimeError(f"ffmpeg завершился с ошибкой: {error.strip()[:600]}")
+
+    if not target.exists() or target.stat().st_size == 0:
+        raise RuntimeError("ffmpeg не создал выходной файл")
 
 
 def encode_video(
@@ -441,52 +564,28 @@ def encode_video(
     if target.exists():
         raise FileExistsError(f"цель уже существует: {target}")
 
+    audio_stream = pick_audio_stream(source, ffmpeg)
     command = build_command(
         ffmpeg, source, target, codec=codec, crf=crf,
-        preset=preset, max_height=max_height,
+        preset=preset, max_height=max_height, audio_stream=audio_stream,
     )
-    process = subprocess.Popen(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        creationflags=CREATE_NO_WINDOW,
-    )
-    _register(process)
-
+    audio_dropped = False
     try:
-        assert process.stdout is not None
-        for line in process.stdout:
-            if cancel is not None and cancel():
-                process.terminate()
-                break
-            key, _, value = line.strip().partition("=")
-            if key in ("out_time_ms", "out_time_us") and duration > 0:
-                try:
-                    seconds = float(value) / 1_000_000
-                except ValueError:
-                    continue
-                if progress is not None:
-                    progress(min(99.0, seconds / duration * 100))
-        process.wait()
-        error = ""
-        if process.stderr is not None:
-            error = process.stderr.read() or ""
-    finally:
-        _unregister(process)
-
-    if process.returncode != 0:
-        if target.exists():
-            try:
-                target.unlink()
-            except OSError:
-                pass
-        raise RuntimeError(f"ffmpeg завершился с ошибкой: {error.strip()[:400]}")
-
-    if not target.exists() or target.stat().st_size == 0:
-        raise RuntimeError("ffmpeg не создал выходной файл")
+        _execute(command, target, duration, progress, cancel)
+    except RuntimeError as exc:
+        message = str(exc)
+        # Недекодируемая дорожка (например, apple_apac) — пробуем без звука.
+        if audio_stream is not None and (
+            "decoder" in message.lower() or "Invalid argument" in message
+        ):
+            command = build_command(
+                ffmpeg, source, target, codec=codec, crf=crf,
+                preset=preset, max_height=max_height, audio_stream=None,
+            )
+            _execute(command, target, duration, progress, cancel)
+            audio_dropped = True
+        else:
+            raise
 
     if progress is not None:
         progress(100.0)
@@ -495,4 +594,5 @@ def encode_video(
         "size": target.stat().st_size,
         "codec": codec,
         "encoder": CODECS[codec]["encoder"],
+        "audio_dropped": audio_dropped,
     }

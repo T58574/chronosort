@@ -107,7 +107,6 @@ def convert(
 
     with Image.open(source) as image:
         image.load()
-        original = image.copy()
         icc = image.info.get("icc_profile")
         exif = image.getexif()
         prepared = _prepare(image, fmt, max_dimension)
@@ -143,7 +142,9 @@ def convert(
                         f"размер изменился: {expected_size} → {check.size}"
                     )
                 if verify:
-                    score = _similarity(original, check)
+                    # Сравниваем с уже приведённой картинкой: поворот EXIF
+                    # запекается в пиксели, иначе 90° даёт «разницу» в 80+.
+                    score = _similarity(prepared, check)
                     if score > SIMILARITY_THRESHOLD:
                         raise ConversionError(
                             f"изображение слишком сильно изменилось (разница {score:.1f})"

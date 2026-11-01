@@ -39,6 +39,37 @@ def test_amf_command_flags():
     assert "-qp_i 30" in text
 
 
+def test_audio_mapping_flags():
+    command = ffmpeg.build_command(
+        Path("ffmpeg"), Path("in.mkv"), Path("out.mp4"), audio_stream=1
+    )
+    assert "0:a:1?" in " ".join(command)
+
+    silent = ffmpeg.build_command(
+        Path("ffmpeg"), Path("in.mkv"), Path("out.mp4"), audio_stream=None
+    )
+    assert "-an" in silent
+
+
+def test_pick_audio_stream_with_two_tracks(tmp_path):
+    executable = ffmpeg.find_ffmpeg()
+    assert executable is not None
+    source = tmp_path / "two_audio.mp4"
+    subprocess.run(
+        [
+            str(executable), "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=15:duration=2",
+            "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+            "-f", "lavfi", "-i", "sine=frequency=880:duration=2",
+            "-map", "0:v", "-map", "1:a", "-map", "2:a",
+            "-c:v", "libx264", "-c:a", "aac", "-shortest", str(source),
+        ],
+        check=True, capture_output=True, timeout=180,
+    )
+
+    assert ffmpeg.pick_audio_stream(source, executable) == 0
+
+
 def test_nvenc_command_flags():
     command = ffmpeg.build_command(
         Path("ffmpeg"), Path("in.mkv"), Path("out.mp4"),
