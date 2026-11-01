@@ -65,6 +65,10 @@ def _from_mediainfo(path: Path) -> MediaMeta:
         except (TypeError, ValueError):
             meta.extra["bitrate"] = 0
 
+    #: Есть ли вообще видеопоток. У записей с телефона бывает только звук
+    #: (AAC) под расширением .mp4 — такое нельзя перекодировать в видео.
+    meta.extra["has_video"] = bool(videos)
+
     if videos:
         track = videos[0]
         meta.extra["video_codec"] = str(getattr(track, "format", "") or "").upper()

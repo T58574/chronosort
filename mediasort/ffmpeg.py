@@ -7,6 +7,7 @@ ffmpeg не входит в комплект: программа умеет ск
 from __future__ import annotations
 
 import os
+import queue
 import shutil
 import subprocess
 import sys
@@ -17,7 +18,7 @@ import zipfile
 from pathlib import Path
 from typing import Callable
 
-from .config import state_root
+from .config import state_root, state_roots
 
 FFMPEG_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
 
@@ -115,6 +116,20 @@ ProgressFn = Callable[[int, int, str], None]
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
+#: Сколько байт ошибок ffmpeg держим для сообщения (остальное отбрасываем).
+_MAX_STDERR = 64 * 1024
+#: Поток ошибок сверх этого предела означает, что декодер «сыпется» на битом
+#: файле. Такой файл не закодировать — его нужно копировать как есть.
+_MAX_ERROR_FLOOD = 4 * 1024 * 1024
+
+
+class NoVideoStream(RuntimeError):
+    """В файле нет видеопотока (например, только звук) — кодировать нечего."""
+
+
+class EncodeStalled(RuntimeError):
+    """ffmpeg перестал двигаться: процесс погашен, файл нужно копировать как есть."""
+
 #: Все запущенные ffmpeg — чтобы гарантированно погасить их при выходе.
 _ACTIVE: dict[int, subprocess.Popen] = {}
 _ACTIVE_LOCK = threading.Lock()
@@ -164,26 +179,47 @@ def terminate_all(grace: float = 3.0) -> int:
     return len(processes)
 
 
+def install_dirs() -> list[Path]:
+    """Где искать ffmpeg: рабочий каталог и исходные (могут быть read-only)."""
+    dirs: list[Path] = []
+    for root in state_roots():
+        candidate = root / "ffmpeg"
+        if candidate not in dirs:
+            dirs.append(candidate)
+    return dirs
+
+
 def install_dir() -> Path:
+    """Куда ставить ffmpeg: в уже существующую установку, иначе — в рабочий каталог."""
+    for candidate in install_dirs():
+        if (candidate / "bin" / "ffmpeg.exe").exists() or (
+            candidate / "ffmpeg.exe"
+        ).exists():
+            return candidate
     return state_root() / "ffmpeg"
 
 
 def find_ffmpeg() -> Path | None:
-    """Найти ffmpeg: переменная окружения, PATH, наш каталог."""
+    """Найти ffmpeg: переменная окружения, PATH, наши каталоги."""
     override = os.environ.get("MEDIASORT_FFMPEG")
     if override and Path(override).exists():
         return Path(override)
     found = shutil.which("ffmpeg")
     if found:
         return Path(found)
-    for candidate in (
-        install_dir() / "bin" / "ffmpeg.exe",
-        install_dir() / "ffmpeg.exe",
-        install_dir() / "bin" / "ffmpeg",
-        Path(__file__).resolve().parent.parent / "tools" / "ffmpeg" / "bin" / "ffmpeg.exe",
-    ):
-        if candidate.exists():
-            return candidate
+    for directory in install_dirs():
+        for candidate in (
+            directory / "bin" / "ffmpeg.exe",
+            directory / "ffmpeg.exe",
+            directory / "bin" / "ffmpeg",
+        ):
+            if candidate.exists():
+                return candidate
+    bundled = (
+        Path(__file__).resolve().parent.parent / "tools" / "ffmpeg" / "bin" / "ffmpeg.exe"
+    )
+    if bundled.exists():
+        return bundled
     return None
 
 
@@ -191,12 +227,13 @@ def find_ffprobe() -> Path | None:
     found = shutil.which("ffprobe")
     if found:
         return Path(found)
-    for candidate in (
-        install_dir() / "bin" / "ffprobe.exe",
-        install_dir() / "ffprobe.exe",
-    ):
-        if candidate.exists():
-            return candidate
+    for directory in install_dirs():
+        for candidate in (
+            directory / "bin" / "ffprobe.exe",
+            directory / "ffprobe.exe",
+        ):
+            if candidate.exists():
+                return candidate
     return None
 
 
@@ -492,52 +529,186 @@ def build_command(
     return args
 
 
+def has_video_stream(source: str | Path) -> bool | None:
+    """Есть ли в файле видеопоток.
+
+    ``None`` — проверить не удалось (нет ffprobe): тогда пробуем кодировать.
+    Файлы, где только звук («Моя запись» с телефона), кодировать бессмысленно.
+    """
+    probe = find_ffprobe()
+    if probe is None:
+        return None
+    try:
+        completed = subprocess.run(
+            [
+                str(probe), "-v", "error", "-select_streams", "v",
+                "-show_entries", "stream=index", "-of", "csv=p=0", str(source),
+            ],
+            capture_output=True, text=True, timeout=60,
+            creationflags=CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    return bool((completed.stdout or "").strip())
+
+
+def _kill_process(process: subprocess.Popen) -> None:
+    """Погасить ffmpeg: сначала мягко, затем принудительно."""
+    try:
+        if process.poll() is not None:
+            return
+        process.terminate()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+    except OSError:
+        pass
+
+
+def _discard_target(target: Path) -> None:
+    try:
+        if target.exists():
+            target.unlink()
+    except OSError:
+        pass
+
+
 def _execute(
     command: list[str],
     target: Path,
     duration: float,
     progress: Callable[[float], None] | None,
     cancel: Callable[[], bool] | None,
+    *,
+    stall_seconds: float = 0.0,
 ) -> None:
+    """Запустить ffmpeg и следить за ним.
+
+    Раньше stderr вычитывался только после завершения процесса. На битом
+    файле ffmpeg засыпает stderr ошибками, буфер трубы переполняется, процесс
+    встаёт на записи в stderr, а мы — на чтении stdout: вечное «99%».
+    Поэтому stdout и stderr читаются параллельно, а зависание и поток ошибок
+    приводят к принудительной остановке.
+    """
     process = subprocess.Popen(
         command,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
         creationflags=CREATE_NO_WINDOW,
     )
     _register(process)
-    error = ""
+    assert process.stdout is not None and process.stderr is not None
+
+    lines: "queue.Queue[bytes | None]" = queue.Queue()
+    errors = bytearray()
+    errors_lock = threading.Lock()
+    error_total = 0
+
+    def pump_stdout() -> None:
+        try:
+            for line in process.stdout:
+                lines.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            lines.put(None)
+
+    def pump_stderr() -> None:
+        nonlocal error_total
+        stream = process.stderr
+        read = getattr(stream, "read1", None) or stream.read
+        try:
+            while True:
+                chunk = read(65536)
+                if not chunk:
+                    break
+                with errors_lock:
+                    error_total += len(chunk)
+                    if len(errors) < _MAX_STDERR:
+                        errors.extend(chunk[: _MAX_STDERR - len(errors)])
+        except (OSError, ValueError):
+            pass
+
+    reader = threading.Thread(target=pump_stdout, daemon=True)
+    err_reader = threading.Thread(target=pump_stderr, daemon=True)
+    reader.start()
+    err_reader.start()
+
+    stalled = False
+    flooded = False
+    cancelled = False
+    last_progress = time.monotonic()
+    last_seconds = -1.0
     try:
-        assert process.stdout is not None
-        for line in process.stdout:
-            if cancel is not None and cancel():
-                process.terminate()
+        while True:
+            try:
+                raw = lines.get(timeout=1.0)
+            except queue.Empty:
+                with errors_lock:
+                    flood = error_total > _MAX_ERROR_FLOOD
+                if flood and process.poll() is None:
+                    flooded = True
+                    _kill_process(process)
+                    break
+                if stall_seconds and process.poll() is None:
+                    if time.monotonic() - last_progress > stall_seconds:
+                        stalled = True
+                        _kill_process(process)
+                        break
+                continue
+            if raw is None:
                 break
-            key, _, value = line.strip().partition("=")
+            if cancel is not None and cancel():
+                cancelled = True
+                _kill_process(process)
+                break
+            text = raw.decode("utf-8", "replace").strip()
+            key, _, value = text.partition("=")
             if key in ("out_time_ms", "out_time_us") and duration > 0:
                 try:
                     seconds = float(value) / 1_000_000
                 except ValueError:
                     continue
-                if progress is not None:
-                    progress(min(99.0, seconds / duration * 100))
-        process.wait()
-        if process.stderr is not None:
-            error = process.stderr.read() or ""
+                if seconds > last_seconds:
+                    last_seconds = seconds
+                    last_progress = time.monotonic()
+                    if progress is not None:
+                        progress(min(99.0, seconds / duration * 100))
+        try:
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            _kill_process(process)
     finally:
+        if process.poll() is None:
+            _kill_process(process)
+        reader.join(timeout=5)
+        err_reader.join(timeout=5)
         _unregister(process)
 
+    error = bytes(errors).decode("utf-8", "replace").strip()
+    if cancelled:
+        raise RuntimeError("кодирование остановлено")
+    if flooded:
+        _discard_target(target)
+        raise EncodeStalled(
+            "файл повреждён: ffmpeg выдал гигантский поток ошибок, "
+            "перекодировать его нельзя"
+        )
+    if stalled:
+        _discard_target(target)
+        raise EncodeStalled(
+            f"ffmpeg завис: прогресса нет {stall_seconds:.0f} с, процесс остановлен"
+        )
     if process.returncode != 0:
-        if target.exists():
-            try:
-                target.unlink()
-            except OSError:
-                pass
-        raise RuntimeError(f"ffmpeg завершился с ошибкой: {error.strip()[:600]}")
-
+        _discard_target(target)
+        raise RuntimeError(f"ffmpeg завершился с ошибкой: {error[:600]}")
     if not target.exists() or target.stat().st_size == 0:
         raise RuntimeError("ffmpeg не создал выходной файл")
 
@@ -553,6 +724,7 @@ def encode_video(
     duration: float = 0.0,
     progress: Callable[[float], None] | None = None,
     cancel: Callable[[], bool] | None = None,
+    stall_seconds: float = 0.0,
 ) -> dict:
     """Перекодировать видео. Существующий файл не перезаписывается."""
     ffmpeg = find_ffmpeg()
@@ -564,6 +736,11 @@ def encode_video(
     if target.exists():
         raise FileExistsError(f"цель уже существует: {target}")
 
+    if has_video_stream(source) is False:
+        raise NoVideoStream(
+            f"в файле нет видеопотока (только звук): {source.name}"
+        )
+
     audio_stream = pick_audio_stream(source, ffmpeg)
     command = build_command(
         ffmpeg, source, target, codec=codec, crf=crf,
@@ -571,8 +748,11 @@ def encode_video(
     )
     audio_dropped = False
     try:
-        _execute(command, target, duration, progress, cancel)
+        _execute(command, target, duration, progress, cancel,
+                 stall_seconds=stall_seconds)
     except RuntimeError as exc:
+        if isinstance(exc, EncodeStalled):
+            raise
         message = str(exc)
         # Недекодируемая дорожка (например, apple_apac) — пробуем без звука.
         if audio_stream is not None and (
@@ -582,7 +762,8 @@ def encode_video(
                 ffmpeg, source, target, codec=codec, crf=crf,
                 preset=preset, max_height=max_height, audio_stream=None,
             )
-            _execute(command, target, duration, progress, cancel)
+            _execute(command, target, duration, progress, cancel,
+                     stall_seconds=stall_seconds)
             audio_dropped = True
         else:
             raise

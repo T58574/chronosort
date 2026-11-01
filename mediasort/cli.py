@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import shutil
 import sys
+import time
 from pathlib import Path
 
 from . import __version__
@@ -18,17 +19,22 @@ from .config import (
     VIDEO_CODECS,
     Settings,
     state_root,
+    state_roots,
 )
 from .db import Cache
 from .executor import Executor
 from .journal import Journal, list_runs
+from .manifest import load_completed
 from .planner import build_plan, export_csv
 from .safety import ProcessLock
 from .scan import walk
 from .undo import can_undo, undo_run
 from .util import human_size
+from .verify import cleanup_part_files, fix_report, verify_run
 
-COMMANDS = {"tui", "scan", "apply", "undo", "devices", "doctor", "get-ffmpeg"}
+COMMANDS = {
+    "tui", "scan", "apply", "undo", "devices", "doctor", "get-ffmpeg", "verify",
+}
 
 
 # ----------------------------------------------------------------------
@@ -84,8 +90,21 @@ def _print_plan(plan, limit: int) -> None:
 def cmd_tui(args: argparse.Namespace) -> int:
     from .tui import run_tui
 
-    run_tui(args.path)
+    # Без явного пути TUI подхватывает настройки прошлого раза (папки,
+    # кодек, сжатие). Явный путь по-прежнему имеет приоритет.
+    start = args.path or None
+    run_tui(start)
     return 0
+
+
+def _completed(args: argparse.Namespace, settings: Settings):
+    """Индекс уже сделанного: без него повторный запуск всё перекодирует."""
+    if getattr(args, "redo", False) or not settings.reuse_completed:
+        return None
+    try:
+        return load_completed(settings.source, settings.dest)
+    except Exception:
+        return None
 
 
 def cmd_scan(args: argparse.Namespace) -> int:
@@ -101,7 +120,10 @@ def cmd_scan(args: argparse.Namespace) -> int:
             walk(settings.source, exclude_dirs=(settings.dest,),
                  follow_links=settings.follow_links)
         )
-        plan = build_plan(entries, settings, cache=cache, workers=args.workers)
+        plan = build_plan(
+            entries, settings, cache=cache, workers=args.workers,
+            completed=_completed(args, settings),
+        )
 
     _print_plan(plan, args.limit)
     if args.csv:
@@ -123,7 +145,10 @@ def cmd_apply(args: argparse.Namespace) -> int:
 
     with Cache(state_root() / "index.db") as cache:
         entries = list(walk(settings.source, exclude_dirs=(settings.dest,)))
-        plan = build_plan(entries, settings, cache=cache, workers=args.workers)
+        plan = build_plan(
+            entries, settings, cache=cache, workers=args.workers,
+            completed=_completed(args, settings),
+        )
 
     _print_plan(plan, args.limit)
     with ProcessLock(state_root() / "locks" / f"{plan.run_id}.lock"):
@@ -163,6 +188,149 @@ def cmd_undo(args: argparse.Namespace) -> int:
         for src, error in result.errors[:10]:
             print(f"  {src}: {error}", file=sys.stderr)
     return 0 if result.failed == 0 else 1
+
+
+def _one_line(text: str, limit: int = 170) -> str:
+    """Первая строка ошибки без многострочного хвоста ffmpeg."""
+    first = str(text).replace("\r", "").split("\n", 1)[0].strip()
+    return first if len(first) <= limit else first[: limit - 1] + "…"
+
+
+def _print_verify(report, limit: int) -> None:
+    counts = report.counts()
+    when = (
+        time.strftime("%d.%m %H:%M", time.localtime(report.started))
+        if report.started else "—"
+    )
+    print()
+    print(f"Прогон {report.run_id} · {when}")
+    print(f"  из: {report.source}")
+    print(f"  в:  {report.dest}")
+    print()
+    print("  " + report.summary_line())
+    print("-" * 118)
+
+    missing = report.missing()
+    if missing:
+        print(f"  НЕ ПЕРЕНЕСЕНО ({len(missing)}) — этих файлов нет в новой папке:")
+        for item in missing[:limit]:
+            reason = _one_line(item.error or item.detail or "нет записи в журнале")
+            print(
+                f"   {item.seq:>4}  {item.kind:<6} {human_size(item.size):>9}  "
+                f"{item.name}"
+            )
+            print(f"         {reason}")
+        if len(missing) > limit:
+            print(f"   … ещё {len(missing) - limit} (увеличь --limit)")
+
+    duplicates = report.uncovered_duplicates()
+    if duplicates:
+        print(
+            f"\n  ДУБЛИКАТЫ БЕЗ КОПИИ ({len(duplicates)}) — оригинал не сохранился:"
+        )
+        for item in duplicates[:limit]:
+            print(
+                f"   {item.seq:>4}  {item.kind:<6} {human_size(item.size):>9}  "
+                f"{item.src}"
+            )
+        if len(duplicates) > limit:
+            print(f"   … ещё {len(duplicates) - limit}")
+
+    if report.unplanned:
+        print(
+            f"\n  ВНЕ ПЛАНА ({len(report.unplanned)}) — "
+            f"{human_size(report.unplanned_bytes())}:"
+        )
+        for path, kind, size in report.unplanned[:limit]:
+            print(f"         {kind:<6} {human_size(size):>9}  {path}")
+        if len(report.unplanned) > limit:
+            print(f"   … ещё {len(report.unplanned) - limit}")
+
+    if counts["bad"]:
+        print(f"\n  ПОВРЕЖДЁННЫЕ (хеш не совпал): {counts['bad']}")
+        for item in report.items:
+            if item.status == "bad":
+                print(f"   {item.seq:>4}  {item.dst} — {item.detail}")
+    print("-" * 118)
+
+
+def _export_verify_csv(report, path: str) -> Path:
+    import csv as csv_module
+
+    target = Path(path).expanduser().absolute()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(target, "w", encoding="utf-8-sig", newline="") as handle:
+        writer = csv_module.writer(handle, delimiter=";")
+        writer.writerow(
+            ["#", "статус", "действие", "тип", "размер", "источник", "куда", "детали"]
+        )
+        for item in report.items:
+            writer.writerow([
+                item.seq, item.status, item.action, item.kind, item.size,
+                str(item.src), str(item.dst or ""), item.error or item.detail,
+            ])
+        for src, kind, size in report.unplanned:
+            writer.writerow(["", "вне_плана", "copy", kind, size, str(src), "", ""])
+    return target
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    runs_root = Path(args.runs).expanduser().absolute() if args.runs else None
+    if args.list:
+        runs = list_runs(runs_root)
+        print("прогоны:")
+        for info in runs:
+            when = time.strftime("%d.%m %H:%M", time.localtime(info.started))
+            print(
+                f"  {info.run_id}  {when}  {info.status:<14} "
+                f"{info.source} → {info.dest}"
+            )
+        return 0
+
+    source = Path(args.path).expanduser().absolute() if args.path else None
+    dest = Path(args.dest).expanduser().absolute() if args.dest else None
+    try:
+        report = verify_run(
+            args.run, source=source, dest=dest, runs_root=runs_root,
+            deep=args.deep,
+        )
+    except LookupError as exc:
+        print(f"сверка: {exc}", file=sys.stderr)
+        return 2
+
+    _print_verify(report, args.limit)
+
+    if args.clean:
+        removed = cleanup_part_files(report.dest)
+        print(f"удалено временных .part-файлов: {len(removed)}")
+
+    if args.fix and report.problem_count() > 0:
+        print("\nвосстанавливаю недостающее копированием оригинала…")
+        result = fix_report(
+            report, runs_root=runs_root, copy_duplicates=args.all,
+        )
+        print("  " + result.summary_text())
+        base = runs_root if runs_root is not None else state_root() / "runs"
+        print(f"  журнал: {base / result.run_id}")
+        for src, error in result.errors[:10]:
+            print(f"  ошибка: {src}: {error}")
+        report = verify_run(
+            args.run, source=source, dest=dest, runs_root=runs_root, deep=False,
+        )
+        print("\nпосле восстановления:")
+        print("  " + report.summary_line())
+    elif args.fix:
+        print("\nвосстанавливать нечего: всё на месте")
+
+    if args.csv:
+        path = _export_verify_csv(report, args.csv)
+        print(f"\nCSV: {path}")
+
+    if report.problem_count() == 0:
+        print("\nитог: все файлы из плана есть в папке назначения.")
+        return 0
+    print("\nитог: есть файлы, которых нет в назначении — не удаляй старую папку.")
+    return 1
 
 
 def cmd_devices(args: argparse.Namespace) -> int:
@@ -207,7 +375,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     print(f"MediaSorter {__version__}")
     print(f"Python: {platform.python_version()} ({platform.architecture()[0]})")
     print(f"Система: {platform.platform()}")
-    print(f"Состояние: {state_root()}")
+    print(f"Состояние (запись): {state_root()}")
+    extra = state_roots()[1:]
+    if extra:
+        print("  ещё каталоги (чтение): " + "; ".join(str(root) for root in extra))
 
     checks = [
         ("Pillow", "PIL"),
@@ -253,7 +424,10 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command")
 
     tui = sub.add_parser("tui", help="интерфейс (по умолчанию)")
-    tui.add_argument("path", nargs="?", default=".", help="папка для разбора")
+    tui.add_argument(
+        "path", nargs="?",
+        help="папка для разбора (по умолчанию — прошлая или текущая)",
+    )
     tui.set_defaults(func=cmd_tui)
 
     for name, func, help_text in (
@@ -288,11 +462,33 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--retry-steps", type=int, default=3,
                        help="сколько раз пробовать сильнее, если файл не уменьшился "
                             "(0 — сразу копировать оригинал)")
+        p.add_argument("--redo", action="store_true",
+                       help="игнорировать журналы прошлых прогонов и обработать всё заново")
         p.set_defaults(func=func)
         if name == "scan":
             p.add_argument("--csv", help="сохранить план в CSV")
         if name == "apply":
             p.add_argument("--yes", action="store_true", help="подтвердить применение")
+
+    verify = sub.add_parser(
+        "verify", help="сверить прогон с папкой назначения и восстановить пропуски"
+    )
+    verify.add_argument("path", nargs="?", help="папка-источник (по умолчанию — из прогона)")
+    verify.add_argument("--dest", help="папка назначения")
+    verify.add_argument("--run", help="id прогона (по умолчанию — последний)")
+    verify.add_argument("--runs", help="каталог журналов прогонов")
+    verify.add_argument("--list", action="store_true", help="показать прогоны")
+    verify.add_argument("--deep", action="store_true",
+                        help="пересчитать хеши готовых файлов (долго, но надёжно)")
+    verify.add_argument("--fix", action="store_true",
+                        help="скопировать недостающие файлы как есть")
+    verify.add_argument("--all", action="store_true",
+                        help="при восстановлении копировать и дубликаты без оригинала")
+    verify.add_argument("--clean", action="store_true",
+                        help="удалить из назначения дампы .part-* от оборванных прогонов")
+    verify.add_argument("--limit", type=int, default=50, help="сколько строк показать")
+    verify.add_argument("--csv", help="сохранить отчёт в CSV")
+    verify.set_defaults(func=cmd_verify)
 
     undo = sub.add_parser("undo", help="откатить прогон")
     undo.add_argument("run_id", nargs="?", help="id прогона")

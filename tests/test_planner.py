@@ -228,6 +228,28 @@ def test_compress_preset_skips_existing_result(tmp_path):
     assert "уже сжато" in plan.items[0].reason
 
 
+def test_fallback_original_in_destination_is_not_duplicated(tmp_path):
+    """Если сжатие когда-то не удалось, оригинал лежит рядом с исходным
+    расширением — повторный запуск не должен плодить «_1»."""
+    photo = make_photo(tmp_path / "IMG_10.jpg")
+    dest = tmp_path / "_Sorted"
+    settings = Settings(
+        source=tmp_path, dest=dest, photo_convert=True, photo_format="avif",
+    )
+    first = build_plan([entry_for(photo)], settings)
+    target = first.items[0].dst
+    assert target is not None and target.suffix == ".avif"
+
+    fallback = target.with_suffix(".jpg")
+    fallback.parent.mkdir(parents=True, exist_ok=True)
+    fallback.write_bytes(photo.read_bytes())
+
+    again = build_plan([entry_for(photo)], settings)
+    assert again.items[0].action == "skip"
+    assert "оригинал уже есть" in again.items[0].reason
+    assert again.items[0].dst == fallback
+
+
 def test_sidecar_moves_with_media(tmp_path):
     photo = make_photo(tmp_path / "IMG_9.jpg")
     sidecar = tmp_path / "IMG_9.jpg.json"

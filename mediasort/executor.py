@@ -20,6 +20,12 @@ from .util import human_size, long_path
 
 ProgressFn = Callable[[int, int, PlanItem, str], None]
 
+
+def _short_error(exc: BaseException, limit: int = 120) -> str:
+    """Короткое описание ошибки для журнала и интерфейса."""
+    text = f"{exc.__class__.__name__}: {exc}".replace("\n", " ").strip()
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
 #: Насколько усиливать сжатие на каждой дополнительной попытке.
 #: Видео: CRF/QP выше на 4. Фото: качество ниже на 10.
 VIDEO_CRF_STEP = 4
@@ -168,9 +174,9 @@ class Executor:
 
         with self._lock:
             index = self._done + 1
-        if self.progress is not None:
-            self.progress(index, self._total, item, item.action_text)
         try:
+            if self.progress is not None:
+                self.progress(index, self._total, item, item.action_text)
             self._apply(item)
         except Exception as exc:  # ошибка одного файла не рушит прогон
             self._record_failure(item, exc)
@@ -219,12 +225,24 @@ class Executor:
                 raise ValueError(
                     "перенос со сжатием запрещён: оригинал нельзя терять"
                 )
-            if item.transform == "video":
-                self._transcode_video(item)
-            elif item.transform == "photo":
-                self._transcode_photo(item)
-            else:
-                raise ValueError(f"неизвестное преобразование: {item.transform}")
+            try:
+                if item.transform == "video":
+                    self._transcode_video(item)
+                elif item.transform == "photo":
+                    self._transcode_photo(item)
+                else:
+                    raise ValueError(f"неизвестное преобразование: {item.transform}")
+            except Exception as exc:
+                # Сжатие не удалось (битый файл, нет видеопотока, зависший
+                # ffmpeg). Файл нельзя терять: копируем оригинал как есть.
+                if self._stop.is_set() or not self.plan.settings.fallback_copy_on_error:
+                    raise
+                self._note_fallback(item, exc)
+                self._copy_original(
+                    item, [],
+                    reason=f"сжатие не удалось ({_short_error(exc)}) — скопирован оригинал",
+                    error=str(exc),
+                )
         else:
             verify = self.plan.settings.verify_hash
             if item.action == "copy":
@@ -387,7 +405,10 @@ class Executor:
             self._claimed.add(str(chosen).casefold())
         return chosen
 
-    def _copy_original(self, item: PlanItem, losses: list[dict]) -> None:
+    def _copy_original(
+        self, item: PlanItem, losses: list[dict], *,
+        reason: str = "", error: str = "",
+    ) -> None:
         """Ни одна попытка не дала выигрыша — копируем оригинал как есть."""
         assert item.dst is not None
         destination = self._free_destination(item)
@@ -399,17 +420,35 @@ class Executor:
             self.report.ok += 1
             self.report.uncompressed += 1
             self.report.bytes_copied += item.size
-        self.journal.write({
+        record = {
             "op": "copy", "seq": item.seq, "src": str(item.src),
             "dst": str(destination), "size": item.size, "status": "ok",
             "hash": digest, "kind": item.kind,
-            "reason": "сжатие не дало выигрыша — скопирован оригинал",
+            "reason": reason or "сжатие не дало выигрыша — скопирован оригинал",
             "attempts": losses,
-        })
+        }
+        if error:
+            record["error"] = error
+        self.journal.write(record)
         if self.progress is not None:
             with self._lock:
                 index = self._done + 1
             self.progress(index, self._total, item, "копирую оригинал без сжатия")
+
+    def _note_fallback(self, item: PlanItem, exc: BaseException) -> None:
+        """Записать в журнал, что сжатие сорвалось и будет копия оригинала."""
+        self.journal.write({
+            "op": "transcode", "seq": item.seq, "src": str(item.src),
+            "status": "error",
+            "reason": "сжатие не удалось — копирую оригинал",
+            "error": _short_error(exc, 600),
+        })
+        if self.progress is not None:
+            with self._lock:
+                index = self._done + 1
+            self.progress(
+                index, self._total, item, "сжатие не удалось — копирую оригинал"
+            )
 
     # --- перекодирование ---------------------------------------------
     def _transcode_video(self, item: PlanItem) -> None:
@@ -438,6 +477,8 @@ class Executor:
                     progress=lambda percent, n=number, total=len(attempts): (
                         self._sub_progress(item, percent, n, total)
                     ),
+                    cancel=lambda: self._stop.is_set(),
+                    stall_seconds=settings.transcode_stall_seconds,
                 )
             except BaseException:
                 self._discard(temp)

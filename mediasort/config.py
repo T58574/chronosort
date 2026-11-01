@@ -29,21 +29,16 @@ VIDEO_CODECS = (
 )
 
 
-def state_root() -> Path:
-    """Каталог состояния: журналы, индекс, логи, блокировки.
-
-    Пробуем стандартные места по очереди: переменная окружения,
-    LOCALAPPDATA, папка проекта, временный каталог. Первое, куда
-    реально можно писать, и становится рабочим.
-    """
-    global _STATE_ROOT
-    if _STATE_ROOT is not None:
-        return _STATE_ROOT
-
+def _candidate_roots() -> list[Path]:
+    """Стандартные места состояния в порядке приоритета."""
     candidates: list[Path] = []
     override = os.environ.get("MEDIASORT_STATE")
     if override:
         candidates.append(Path(override).expanduser())
+    #: Портативный режим: состояние лежит рядом с программой (в git-папке),
+    #: чтобы журналы, кэш и ffmpeg были в одном месте. Если писать туда
+    #: нельзя (установка в Program Files), уходим в стандартные каталоги.
+    candidates.append(Path(__file__).resolve().parent.parent / "state")
     if os.name == "nt":
         base = os.environ.get("LOCALAPPDATA")
         if base:
@@ -53,10 +48,28 @@ def state_root() -> Path:
         candidates.append(
             (Path(base) if base else Path.home() / ".local" / "state") / "mediasort"
         )
-    candidates.append(Path(__file__).resolve().parent.parent / "state")
     candidates.append(Path(tempfile.gettempdir()) / APP_NAME)
 
+    unique: list[Path] = []
     for candidate in candidates:
+        if candidate not in unique:
+            unique.append(candidate)
+    return unique
+
+
+def state_root() -> Path:
+    """Рабочий каталог состояния: сюда пишем журналы, кэш, логи, блокировки.
+
+    Пробуем места по очереди: переменная окружения, папка ``state`` рядом
+    с программой, LOCALAPPDATA, временный каталог. Первое, куда реально
+    можно писать, и становится рабочим. Так у portable-запуска всё
+    (журналы, ffmpeg, настройки) лежит в одной папке проекта.
+    """
+    global _STATE_ROOT
+    if _STATE_ROOT is not None:
+        return _STATE_ROOT
+
+    for candidate in _candidate_roots():
         try:
             candidate.mkdir(parents=True, exist_ok=True)
             probe = candidate / ".write-test"
@@ -70,6 +83,23 @@ def state_root() -> Path:
     fallback = Path(tempfile.gettempdir()) / APP_NAME
     _STATE_ROOT = fallback
     return fallback
+
+
+def state_roots() -> list[Path]:
+    """Все каталоги состояния для чтения: рабочий + исходные.
+
+    Каталог может быть доступен только на чтение (запуск в песочнице,
+    чужой профиль). Программа всё равно обязана видеть там журналы
+    прогонов и установленный ffmpeg — иначе «ломаются» кодеки и история.
+    """
+    roots: list[Path] = [state_root()]
+    for candidate in _candidate_roots():
+        try:
+            if candidate.is_dir() and candidate not in roots:
+                roots.append(candidate)
+        except OSError:
+            continue
+    return roots
 
 
 _STATE_ROOT: Path | None = None
@@ -99,6 +129,15 @@ class Settings:
     junk_policy: str = "ignore"  # ignore | quarantine
     fallback_mtime: bool = True
     verify_hash: bool = True
+    #: Повторный запуск сверяется с журналами прошлых прогонов и не
+    #: перекодирует то, что уже лежит в папке назначения.
+    reuse_completed: bool = True
+    #: Если сжатие файла не удалось (битый файл, нет видеопотока), скопировать
+    #: оригинал как есть. Файл никогда не должен пропадать из результата.
+    fallback_copy_on_error: bool = True
+    #: Сколько секунд ждать продвижения кодирования, прежде чем признать
+    #: зависание и погасить ffmpeg (0 — ждать бесконечно).
+    transcode_stall_seconds: int = 180
     #: Если результат сжатия не меньше оригинала — пробовать более сильные
     #: параметры (выше CRF/QP у видео, ниже качество у фото).
     retry_stronger: bool = True
@@ -149,6 +188,7 @@ class Settings:
         self.exclude = tuple(self.exclude)
         #: Без подбора вторая попытка не имеет смысла.
         self.retry_steps = max(0, min(6, int(self.retry_steps)))
+        self.transcode_stall_seconds = max(0, int(self.transcode_stall_seconds))
         if not self.retry_stronger:
             self.retry_steps = 0
 

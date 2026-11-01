@@ -22,6 +22,7 @@ from .classify import is_screenshot
 from .config import DEFAULT_COMPRESS_SUBDIR, Settings
 from .db import Cache
 from .hashing import full_hash, partial_hash
+from .manifest import Completed, is_reusable, norm_path
 from .meta import MediaMeta, read_meta
 from .meta.sidecars import read_sidecar_date
 from .scan import FileEntry
@@ -138,6 +139,9 @@ class Plan:
         transcodes = sum(1 for item in self.items if item.transform and item.included)
         if transcodes:
             parts.append(f"сжатие {transcodes}")
+        already = int(self.stats.get("already_done") or 0)
+        if already:
+            parts.append(f"уже было {already}")
         parts.append(human_size(totals["bytes"]))
         return " · ".join(parts)
 
@@ -331,6 +335,24 @@ def _find_duplicates(
 
 
 # ----------------------------------------------------------------------
+def _completed_for(
+    entry: FileEntry, completed: dict[str, Completed] | None
+) -> Completed | None:
+    """Есть ли уже готовый результат этого файла в папке назначения."""
+    if not completed:
+        return None
+    done = completed.get(norm_path(entry.path))
+    if not is_reusable(done, entry.size):
+        return None
+    assert done is not None
+    try:
+        if Path(done.dst).stat().st_size <= 0:
+            return None
+    except OSError:
+        return None
+    return done
+
+
 def build_plan(
     entries: list[FileEntry],
     settings: Settings,
@@ -338,8 +360,14 @@ def build_plan(
     cache: Cache | None = None,
     progress: ProgressFn | None = None,
     workers: int = 8,
+    completed: dict[str, Completed] | None = None,
 ) -> Plan:
-    """Построить план сортировки. Ничего не меняет на диске."""
+    """Построить план сортировки. Ничего не меняет на диске.
+
+    ``completed`` — индекс уже выполненных операций (см. :mod:`manifest`).
+    Если он передан, файлы, которые уже лежат в папке назначения, получают
+    действие «пропуск» и не перекодируются повторно.
+    """
     media = [e for e in entries if e.kind in ("photo", "video")]
     sidecars = [e for e in entries if e.kind == "sidecar"]
     junk = [e for e in entries if e.kind == "junk"]
@@ -362,7 +390,7 @@ def build_plan(
         compress_dest = settings.dest or (settings.source / DEFAULT_COMPRESS_SUBDIR)
         return _build_compress_plan(
             media, metas, settings, compress_dest,
-            other=len(other), junk=len(junk),
+            other=len(other), junk=len(junk), completed=completed,
         )
 
     duplicates: dict[Path, Path] = {}
@@ -391,6 +419,19 @@ def build_plan(
         seq += 1
         meta = metas[entry.path]
         group = entry.kind
+
+        done = _completed_for(entry, completed)
+        if done is not None:
+            items.append(
+                PlanItem(
+                    seq=seq, src=entry.path, dst=Path(done.dst), action="skip",
+                    reason=f"уже обработано в прогоне {done.run_id}",
+                    kind=group, size=entry.size, date=meta.date,
+                    date_source=meta.date_source, meta=meta,
+                )
+            )
+            continue
+
         shot = group == "photo" and is_screenshot(entry.path)
         warnings: list[str] = []
         if meta.date is None:
@@ -403,6 +444,12 @@ def build_plan(
             and meta.duration <= 0
         ):
             warnings.append("видео не читается — сжатие пропущено")
+        if (
+            group == "video"
+            and settings.compress_video
+            and meta.extra.get("has_video") is False
+        ):
+            warnings.append("только звук — сжатие невозможно, копирую как есть")
 
         if entry.path in duplicates:
             keeper = duplicates[entry.path]
@@ -472,21 +519,40 @@ def build_plan(
             )
             continue
 
-        target = _claim(raw_target, used)
-        if target.exists():
+        # Файл с таким именем уже лежит в назначении (прошлый прогон или
+        # ручная копия). Не добавляем «_1»: иначе повторный запуск плодит
+        # дубликаты вместо того, чтобы просто ничего не делать.
+        fallback_target = raw_target
+        if transform:
+            # Если сжатие когда-то не удалось, рядом мог остаться оригинал с
+            # исходным расширением (.jpg вместо .webp) — его тоже считаем готовым.
+            fallback_target = raw_target.with_suffix(entry.path.suffix)
+        existing: Path | None = None
+        for candidate in (raw_target, fallback_target):
             try:
-                if target.stat().st_size == entry.size:
-                    items.append(
-                        PlanItem(
-                            seq=seq, src=entry.path, dst=target, action="skip",
-                            reason="копия уже есть (размер совпадает)", kind=group,
-                            size=entry.size, date=meta.date,
-                            date_source=meta.date_source, meta=meta, warnings=warnings,
-                        )
-                    )
-                    continue
+                if candidate.exists() and candidate.stat().st_size > 0:
+                    existing = candidate
+                    break
             except OSError:
-                pass
+                continue
+        if existing is not None:
+            used.add(str(existing).casefold())
+            already = existing != raw_target
+            items.append(
+                PlanItem(
+                    seq=seq, src=entry.path, dst=existing, action="skip",
+                    reason=(
+                        "оригинал уже есть в назначении" if already
+                        else "файл уже есть в назначении"
+                    ),
+                    kind=group, size=entry.size, date=meta.date,
+                    date_source=meta.date_source, meta=meta,
+                    warnings=warnings + ["имя совпало — проверь, тот ли это файл"],
+                )
+            )
+            continue
+
+        target = _claim(raw_target, used)
 
         items.append(
             PlanItem(
@@ -533,6 +599,9 @@ def build_plan(
         "other": len(other),
         "sidecars": sum(len(v) for v in sidecar_map.values()),
         "transcode": sum(1 for item in items if item.transform),
+        "already_done": sum(
+            1 for item in items if item.reason.startswith("уже обработано")
+        ),
         "workers": workers,
     }
     return Plan(run_id=uuid.uuid4().hex[:12], settings=settings, items=items, stats=stats)
@@ -554,6 +623,7 @@ def _build_compress_plan(
     *,
     other: int = 0,
     junk: int = 0,
+    completed: dict[str, Completed] | None = None,
 ) -> Plan:
     """Пресет «только сжать»: без дат, переименований и карантина.
 
@@ -565,6 +635,17 @@ def _build_compress_plan(
 
     for seq, entry in enumerate(sorted(media, key=lambda e: str(e.path).casefold()), start=1):
         meta = metas[entry.path]
+        done = _completed_for(entry, completed)
+        if done is not None:
+            items.append(
+                PlanItem(
+                    seq=seq, src=entry.path, dst=Path(done.dst), action="skip",
+                    reason=f"уже обработано в прогоне {done.run_id}",
+                    kind=entry.kind, size=entry.size, date=meta.date,
+                    date_source=meta.date_source, meta=meta,
+                )
+            )
+            continue
         warnings: list[str] = []
         transform, label = _decide_transform(entry, meta, settings)
         relative = _relative_to_source(entry.path, settings.source)
@@ -629,6 +710,9 @@ def _build_compress_plan(
         "other": other,
         "sidecars": 0,
         "transcode": sum(1 for item in items if item.transform),
+        "already_done": sum(
+            1 for item in items if item.reason.startswith("уже обработано")
+        ),
         "workers": 0,
         "preset": "compress",
     }
@@ -648,6 +732,8 @@ def _decide_transform(
 ) -> tuple[str, str]:
     """Нужно ли перекодировать файл и как подписать это в плане."""
     if entry.kind == "video" and settings.compress_video:
+        if meta.extra.get("has_video") is False:
+            return "", ""  # только звук: видеопотока нет, кодировать нечего
         if entry.size < settings.video_min_size_mb * 1024 * 1024:
             return "", ""
         if meta.duration <= 0:

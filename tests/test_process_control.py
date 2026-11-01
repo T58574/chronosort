@@ -1,6 +1,7 @@
 """Проверка аппаратных энкодеров, параллельной очереди и остановки процессов."""
 
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -91,6 +92,35 @@ def test_cpu_command_flags():
 def test_default_workers():
     assert ffmpeg.default_workers("hevc") == 1
     assert ffmpeg.default_workers("hevc_amf") == 3
+
+
+def test_execute_drains_stderr_without_deadlock(tmp_path):
+    """Поток ошибок не должен заполнять трубу и вешать ожидание stdout.
+
+    Именно на этом зависал прогон: ffmpeg сыпал ошибками битого h264, stderr
+    не читался до завершения процесса, труба переполнялась — и всё вставало
+    на 99%.
+    """
+    target = tmp_path / "out.mp4"
+    script = (
+        "import sys, pathlib\n"
+        "target = pathlib.Path(sys.argv[1])\n"
+        "for _ in range(4000):\n"
+        "    sys.stderr.write('x' * 200 + '\\n')\n"
+        "sys.stderr.flush()\n"
+        "for i in range(1, 4):\n"
+        "    print('out_time_ms=%d' % (i * 500000), flush=True)\n"
+        "target.write_bytes(b'data' * 100)\n"
+    )
+    ffmpeg._execute(
+        [sys.executable, "-c", script, str(target)],
+        target,
+        2.0,
+        None,
+        None,
+        stall_seconds=30,
+    )
+    assert target.exists() and target.stat().st_size > 0
 
 
 def test_terminate_all_stops_process():

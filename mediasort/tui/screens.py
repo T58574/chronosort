@@ -33,10 +33,12 @@ from ..devices import dcim_folders, import_device, list_portable_devices, list_v
 from ..executor import Executor
 from ..journal import Journal, list_runs
 from ..planner import Plan, PlanItem, build_plan, export_csv
+from ..manifest import load_completed
 from ..safety import LockError, ProcessLock
 from ..scan import walk
 from ..undo import can_undo, undo_run
 from ..util import human_size
+from ..verify import fix_report, verify_run
 
 if TYPE_CHECKING:  # pragma: no cover
     from .app import MediaSorterApp
@@ -69,6 +71,7 @@ class SetupScreen(Screen):
         Binding("ctrl+q", "quit", "Выход"),
         Binding("f2", "devices", "Устройства"),
         Binding("f5", "scan", "Сканировать"),
+        Binding("f7", "verify", "Сверка"),
     ]
 
     def compose(self) -> ComposeResult:
@@ -107,14 +110,17 @@ class SetupScreen(Screen):
                 yield Button("Скачать ffmpeg", id="ffmpeg")
             with Horizontal(id="buttons"):
                 yield Button("Сканировать", variant="primary", id="scan")
+                yield Button("Сверка", id="verify")
                 yield Button("Устройства", id="devices")
                 yield Button("История", id="history")
                 yield Button("Выход", id="quit")
             yield Static("", id="hint")
             yield Static(
                 "Ничего не меняется, пока ты не подтвердишь план. "
-                "Дубликаты не удаляются, а уезжают в _Duplicates. "
-                "Каждый прогон попадает в журнал и откатывается целиком.",
+                "При переносе дубликаты уезжают в _Duplicates, при копировании "
+                "остаются на месте. F7 — сверка: покажет файлы, которых нет в "
+                "новой папке, и восстановит их. Каждый прогон попадает в журнал "
+                "и откатывается целиком.",
                 id="note",
             )
         yield Footer()
@@ -262,6 +268,15 @@ class SetupScreen(Screen):
                 return
         _app(self).begin_scan(settings)
 
+    def action_verify(self) -> None:
+        """Сверить последний прогон с текущей папкой назначения."""
+        try:
+            settings = self._settings()
+        except Exception as exc:
+            self._show_error(f"Не получилось разобрать настройки: {exc}")
+            return
+        self.app.push_screen(VerifyScreen(settings.source, settings.dest))
+
     def action_devices(self) -> None:
         self.app.push_screen(DevicesScreen(), self._on_device)
 
@@ -280,6 +295,8 @@ class SetupScreen(Screen):
         button_id = event.button.id
         if button_id == "scan":
             self.action_scan()
+        elif button_id == "verify":
+            self.action_verify()
         elif button_id == "devices":
             self.action_devices()
         elif button_id == "history":
@@ -607,10 +624,17 @@ class ScanScreen(Screen):
             self.app.call_from_thread(
                 self._progress, "scan", len(entries), len(entries), "обход завершён"
             )
+            completed = None
+            if settings.reuse_completed:
+                try:
+                    completed = load_completed(settings.source, settings.dest)
+                except Exception:
+                    completed = None
             plan = build_plan(
                 entries,
                 settings,
                 cache=_app(self).cache,
+                completed=completed,
                 progress=lambda phase, done, total, message: self.app.call_from_thread(
                     self._progress, phase, done, total, message
                 ),
@@ -654,6 +678,7 @@ class ReviewScreen(Screen):
         Binding("a", "apply", "применить"),
         Binding("e", "export", "CSV"),
         Binding("h", "history", "история"),
+        Binding("f7", "verify", "сверка"),
         Binding("escape", "back", "назад"),
     ]
 
@@ -672,6 +697,7 @@ class ReviewScreen(Screen):
             with Horizontal(id="tools"):
                 yield Input(placeholder="фильтр: имя, папка, дата…", id="filter")
                 yield Button("Применить (a)", variant="primary", id="apply")
+                yield Button("Сверка (F7)", id="verify")
                 yield Button("CSV (e)", id="export")
                 yield Button("История (h)", id="history")
                 yield Button("Назад", id="back")
@@ -844,6 +870,14 @@ class ReviewScreen(Screen):
     def action_history(self) -> None:
         self.app.push_screen(HistoryScreen())
 
+    def action_verify(self) -> None:
+        self.app.push_screen(
+            VerifyScreen(
+                self.plan.settings.source,
+                self.plan.settings.dest or self.plan.settings.source,
+            )
+        )
+
     def action_back(self) -> None:
         self.app.pop_screen()
 
@@ -852,6 +886,7 @@ class ReviewScreen(Screen):
             "apply": self.action_apply,
             "export": self.action_export,
             "history": self.action_history,
+            "verify": self.action_verify,
             "back": self.action_back,
         }
         handler = mapping.get(event.button.id or "")
@@ -928,6 +963,7 @@ class ApplyScreen(Screen):
                 id="note",
             )
             with Horizontal(id="buttons"):
+                yield Button("Проверить файлы", id="verify", disabled=True)
                 yield Button("История / откат", id="history", disabled=True)
                 yield Button("Новая сортировка", id="again", disabled=True)
                 yield Button("Выход", id="quit", disabled=True)
@@ -1011,7 +1047,11 @@ class ApplyScreen(Screen):
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         button_id = event.button.id
-        if button_id == "history":
+        if button_id == "verify":
+            self.app.push_screen(
+                VerifyScreen(self.plan.settings.source, self.plan.settings.dest)
+            )
+        elif button_id == "history":
             self.app.push_screen(HistoryScreen())
         elif button_id == "again":
             self.app.pop_screen()
@@ -1189,3 +1229,166 @@ class ConfirmUndo(ModalScreen[bool]):
 
     def action_cancel(self) -> None:
         self.dismiss(False)
+
+
+# ======================================================================
+#  Сверка результата
+# ======================================================================
+_STATUS_LABELS = {
+    "missing": "НЕТ В ПАПКЕ",
+    "duplicate-uncovered": "ДУБЛИКАТ БЕЗ КОПИИ",
+    "bad": "БИТЫЙ ХЕШ",
+}
+
+
+class VerifyScreen(Screen):
+    """Всё ли из старой папки есть в новой; восстановление недостающего."""
+
+    BINDINGS = [
+        Binding("escape", "back", "Назад"),
+        Binding("f", "fix", "Восстановить"),
+        Binding("r", "refresh", "Обновить"),
+    ]
+
+    def __init__(self, source: Path, dest: Path) -> None:
+        super().__init__()
+        self.source = source
+        self.dest = dest
+        self._report = None
+
+    def compose(self) -> ComposeResult:
+        yield Header(show_clock=True)
+        with Vertical(id="verify"):
+            yield Static("Сверка: что из источника уже есть в новой папке", id="title")
+            yield Static("ищу последний прогон для этих папок…", id="verify-summary")
+            yield DataTable(id="verify-table", zebra_stripes=True, cursor_type="row")
+            with Horizontal(id="buttons"):
+                yield Button(
+                    "Восстановить недостающее", variant="success", id="fix",
+                    disabled=True,
+                )
+                yield Button("Обновить", id="refresh")
+                yield Button("Назад", id="back")
+            yield RichLog(id="verify-log", markup=False, max_lines=300)
+        yield Footer()
+
+    def on_mount(self) -> None:
+        table = self.query_one("#verify-table", DataTable)
+        table.add_column("Статус", key="status", width=18)
+        table.add_column("Тип", key="kind", width=8)
+        table.add_column("Размер", key="size", width=10)
+        table.add_column("Файл", key="name", width=55)
+        table.add_column("Куда", key="dst", width=45)
+        self.action_refresh()
+
+    def action_refresh(self) -> None:
+        self.query_one("#verify-summary", Static).update("проверяю…")
+        self.run_worker(self._check, thread=True, exclusive=True)
+
+    def _check(self) -> None:
+        try:
+            try:
+                report = verify_run(source=self.source, dest=self.dest)
+            except LookupError:
+                # Папку назначения могли ещё не вписать — берём последний
+                # прогон для этого источника: у него свой dest.
+                report = verify_run(source=self.source)
+        except LookupError as exc:
+            self.app.call_from_thread(self._failed, str(exc))
+            return
+        except Exception as exc:
+            self.app.call_from_thread(
+                self._failed, f"{exc.__class__.__name__}: {exc}"
+            )
+            return
+        self.app.call_from_thread(self._loaded, report)
+
+    def _loaded(self, report) -> None:
+        self._report = report
+        text = report.summary_line()
+        if report.problem_count() == 0:
+            text = f"[green]{text} — всё на месте[/green]"
+        else:
+            text = (
+                f"[yellow]{text}[/yellow] — не удаляй старую папку, "
+                "пока не восстановишь"
+            )
+        self.query_one("#verify-summary", Static).update(text)
+
+        table = self.query_one("#verify-table", DataTable)
+        table.clear()
+        rows = 0
+        for item in report.items:
+            label = _STATUS_LABELS.get(item.status)
+            if label is None:
+                continue
+            table.add_row(
+                label,
+                item.kind,
+                human_size(item.size),
+                _short(item.name, 60),
+                _short(item.dst or "", 50),
+            )
+            rows += 1
+        for path, kind, size in report.unplanned:
+            table.add_row(
+                "ВНЕ ПЛАНА", kind, human_size(size), _short(path.name, 60), "_Other"
+            )
+            rows += 1
+        if rows == 0:
+            table.add_row("всё на месте", "", "", "", "")
+
+        self.query_one("#fix", Button).disabled = report.problem_count() == 0
+        self.query_one("#verify-log", RichLog).write(
+            f"[{_now()}] прогон {report.run_id}: {report.summary_line()}"
+        )
+
+    def _failed(self, message: str) -> None:
+        self.query_one("#verify-summary", Static).update(f"[red]{message}[/red]")
+        self.query_one("#fix", Button).disabled = True
+
+    def action_fix(self) -> None:
+        if self._report is None:
+            return
+        if self._report.problem_count() == 0:
+            self.app.notify("Нечего восстанавливать", severity="information")
+            return
+        self.query_one("#fix", Button).disabled = True
+        self.query_one("#verify-log", RichLog).write("восстанавливаю недостающее…")
+        self.run_worker(self._fix, thread=True, exclusive=True)
+
+    def _fix(self) -> None:
+        try:
+            result = fix_report(self._report)
+        except Exception as exc:
+            self.app.call_from_thread(
+                self._fix_failed, f"{exc.__class__.__name__}: {exc}"
+            )
+            return
+        self.app.call_from_thread(self._fixed, result)
+
+    def _fixed(self, result) -> None:
+        log = self.query_one("#verify-log", RichLog)
+        log.write(f"[{_now()}] {result.summary_text()}")
+        for src, error in result.errors[:5]:
+            log.write(f"ошибка: {src}: {_short(error, 120)}")
+        self.app.notify(result.summary_text(), title="Восстановление")
+        self.action_refresh()
+
+    def _fix_failed(self, message: str) -> None:
+        self.query_one("#verify-log", RichLog).write(f"ОШИБКА: {message}")
+        self.app.notify(message, severity="error")
+        self.query_one("#fix", Button).disabled = False
+
+    def action_back(self) -> None:
+        self.app.pop_screen()
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        mapping = {
+            "fix": self.action_fix,
+            "refresh": self.action_refresh,
+            "back": self.action_back,
+        }
+        handler = mapping.get(event.button.id or "")
+        if handler is not None:
+            handler()

@@ -125,43 +125,58 @@ def read_records(run_dir: str | Path) -> list[dict[str, Any]]:
     return records
 
 
+def _run_bases(root: Path | None) -> list[Path]:
+    """Каталоги с прогонами: явный или все места состояния (для чтения)."""
+    if root is not None:
+        return [Path(root)]
+    from .config import state_roots
+
+    return [candidate / "runs" for candidate in state_roots()]
+
+
 def list_runs(root: Path | None = None) -> list[RunInfo]:
-    """Список прогонов, новые сверху."""
-    base = (root or state_root() / "runs")
-    if not base.exists():
-        return []
+    """Список прогонов, новые сверху.
+
+    Без явного ``root`` журналы ищутся во всех местах состояния: рабочий
+    каталог может быть резервным, а настоящая история лежит в исходном.
+    """
     runs: list[RunInfo] = []
-    for child in sorted(base.iterdir()):
-        if not child.is_dir():
+    seen: set[str] = set()
+    for base in _run_bases(root):
+        if not base.exists():
             continue
-        meta_path = child / "meta.json"
-        result_path = child / "result.json"
-        if not meta_path.exists():
-            continue
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        result: dict[str, Any] = {}
-        if result_path.exists():
+        for child in sorted(base.iterdir()):
+            if not child.is_dir() or child.name in seen:
+                continue
+            meta_path = child / "meta.json"
+            result_path = child / "result.json"
+            if not meta_path.exists():
+                continue
             try:
-                result = json.loads(result_path.read_text(encoding="utf-8"))
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
-                result = {}
-        summary = result.get("summary") or {}
-        runs.append(
-            RunInfo(
-                run_id=child.name,
-                path=child,
-                started=float(meta.get("started") or 0),
-                mode=str(meta.get("mode") or "?"),
-                source=str((meta.get("settings") or {}).get("source") or ""),
-                dest=str((meta.get("settings") or {}).get("dest") or ""),
-                status=str(result.get("status") or "не завершён"),
-                operations=int(result.get("operations") or 0),
-                copied=int(summary.get("copied") or 0),
-                failed=int(summary.get("failed") or 0),
+                continue
+            result: dict[str, Any] = {}
+            if result_path.exists():
+                try:
+                    result = json.loads(result_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    result = {}
+            summary = result.get("summary") or {}
+            seen.add(child.name)
+            runs.append(
+                RunInfo(
+                    run_id=child.name,
+                    path=child,
+                    started=float(meta.get("started") or 0),
+                    mode=str(meta.get("mode") or "?"),
+                    source=str((meta.get("settings") or {}).get("source") or ""),
+                    dest=str((meta.get("settings") or {}).get("dest") or ""),
+                    status=str(result.get("status") or "не завершён"),
+                    operations=int(result.get("operations") or 0),
+                    copied=int(summary.get("copied") or 0),
+                    failed=int(summary.get("failed") or 0),
+                )
             )
-        )
     runs.sort(key=lambda r: r.started, reverse=True)
     return runs
